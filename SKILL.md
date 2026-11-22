@@ -56,9 +56,9 @@ The status command (step 4 of a wake) gives each session its `state`, `kind`
 and `why`, by the table's rules that need no reading. Copy them; never decide
 those rules yourself:
 
-- `idle` with `why` `set aside`: the user set it aside (see
-  [Set a row aside](#set-a-row-aside)) and it still holds. `what` is
-  `Set aside by you at HH:MM.`
+- `idle` with `why` `set aside`: the user set it aside, with `/monitor done`
+  (see [Set a row aside](#set-a-row-aside)) or the board page's Dismiss
+  button, and it still holds. `what` is `Dismissed by you at HH:MM.`
 - `you` with kind `question` or `prompt`, `working`, and `you` with kind
   `run finished`: as in the table below.
 - `idle` with `why` `no closing message`: it has not ended a turn since the hook
@@ -146,14 +146,23 @@ wake that skips step 9 leaves it comparing against stale rows.
 3. Call `list_sessions` with `group` set to `Active` and `limit` 200. These are
    the Active sessions. If it returns none while `monitor.json` has rows, treat
    this like step 2 with `note` set to `could not list the Active group`.
-4. Go down step 3's list and write one `<sessionId>=<lastActivityAt>=<running>`
+4. `ArtifactData` `list` on `dismissals`: the rows the user dismissed on the
+   board page since the last wake. Keep the list and each document's version
+   for step 7.
+
+   Go down step 3's list and write one `<sessionId>=<lastActivityAt>=<running>`
    for each session in it, whichever session caused the wake, with `<running>`
-   `1` when its `isRunning` is true and `0` otherwise. Run, with those after
-   `--active`:
+   `1` when its `isRunning` is true and `0` otherwise. Write one
+   `<document id>=<at>=<lastActivityAt>` for each dismissal, its fields copied
+   as stored. Run, with those after `--active` and `--dismissed` (leave out
+   `--dismissed` when there are none):
 
    ```bash
-   /usr/bin/python3 /Users/bplaut/.claude/skills/monitor/monitor_lib.py status /Users/bplaut/eval-awareness/playground/session-monitor/state --active <id>=<lastActivityAt>=<running> <id>=<lastActivityAt>=<running> ...
+   /usr/bin/python3 /Users/bplaut/.claude/skills/monitor/monitor_lib.py status /Users/bplaut/eval-awareness/playground/session-monitor/state --active <id>=<lastActivityAt>=<running> <id>=<lastActivityAt>=<running> ... --dismissed <id>=<at>=<lastActivityAt> ...
    ```
+
+   If it refuses a dismissal, run it again without that one, and delete it in
+   step 7 all the same.
 
    It prints `checked_at`, `next_by` and `cluster_ok_at` (copy these to the
    board exactly as printed); per session its `state`, `kind` and `why` (see
@@ -165,27 +174,33 @@ wake that skips step 9 leaves it comparing against stale rows.
    `departed` (stored rows whose session you did not pass), `new` (sessions
    with no stored row) and `moved` (sessions whose `lastActivityAt` differs
    from their row's). Work from these three; do not compare the lists yourself.
+   Last it prints `set_aside`, every set-aside that still holds, dismissals
+   included: step 9 stores it as printed.
 5. A session needs re-deciding if any of these holds: `changed` is true; it is
    in `moved` or `new`; one of its recorded jobs is in `job_events`; its stored
-   state is `run` or `working`. Re-decide every Active session if the user
-   typed a command, or more than 45 minutes have passed since `lastWake`.
+   state is `run` or `working`; it has a dismissal from step 4. Re-decide every
+   Active session if the user typed a command, or more than 45 minutes have
+   passed since `lastWake`.
 6. Work out each such session's row: take `state` and `kind` from the status
    output, and for a `read` session decide them from its `closing` or `recap`.
-   Then write `what`, `then` and `detail`. Drop from `setAside` each session
-   whose state is not `idle` with `why` `set aside`: its set-aside has ended.
-7. If any row's state, kind, `what`, `then`, `detail` or `asOf` changed, or
-   `departed` is not empty:
+   Then write `what`, `then` and `detail`.
+7. If any row's state, kind, `what`, `then`, `detail`, `asOf` or
+   `lastActivityAt` changed, or `departed` is not empty:
    - `ArtifactData` `list` on `cards` and on `meta`, for their versions.
    - One `ArtifactData` `batch`: `set` each changed card, `delete` the card
-     of each session in `departed`, `set` `meta/board`. Pin every entry whose document already
+     of each session in `departed`, `delete` each dismissal from step 4,
+     `set` `meta/board`. Pin every entry whose document already
      exists with its version; leave the pin off a new one. On a version
      conflict, list and write once more.
 
-   If nothing changed, write only `meta/board`: `get` it for its version, then
-   `set` it pinned (or unpinned if it does not exist yet).
+   If nothing changed, write only `meta/board`, and delete step 4's
+   dismissals: `get` `meta/board` for its version, then one `batch` that
+   `set`s it pinned (or unpinned if it does not exist yet) and deletes each
+   dismissal pinned to its version.
 8. Set your title to `<N> on you · <HH:MM of next_by> · Monitor`.
-9. Write `monitor.json`, with no row for a session in `departed` and each
-   remaining row's `lastActivityAt` as step 3 gave it.
+9. Write `monitor.json`, with no row for a session in `departed`, each
+   remaining row's `lastActivityAt` as step 3 gave it, and `setAside` set to
+   step 4's `set_aside` exactly as printed.
 10. End the turn:
     - If the user typed a command, reply as that command says.
     - Otherwise, if step 7 wrote a changed or departed row, print
@@ -200,7 +215,7 @@ wake that skips step 9 leaves it comparing against stale rows.
 |---|---|
 | `state` | `you`, `run`, `working` or `idle` |
 | `kind` | For `you` rows: `question`, `prompt`, `run finished` or `hand-off` |
-| `sessionId`, `title` | From `list_sessions` |
+| `sessionId`, `title`, `lastActivityAt` | From `list_sessions`; the page copies `lastActivityAt` into a dismissal, so a click on a card the session has since moved past does nothing |
 | `what`, `then` | The row text; leave `then` out when there is none |
 | `detail` | Where the session stands; leave it out when there is none |
 | `since` | When the session entered this state, as a time with offset copied from the data: a question's or prompt's `ts`; a finished job's `endedAt`; otherwise the session's `lastActivityAt` |
@@ -209,6 +224,10 @@ wake that skips step 9 leaves it comparing against stale rows.
 `meta/board`: `checkedAt` (the status output's `checked_at`), `nextBy` (its
 `next_by`), `clusterOkAt` (its `cluster_ok_at`), `stopped` (null), `note`
 (null).
+
+`dismissals/<session id>` is written by the board page, never by you: the
+user clicked Dismiss on that row. It holds `at` (the click time) and the
+card's `lastActivityAt`. You only read it in step 4 and delete it in step 7.
 
 ### State file
 
@@ -281,7 +300,9 @@ line naming the session as a link.
 
 A set-aside ends when the session's `lastActivityAt` differs from the stored
 one, or its hook status shows a question or prompt whose `ts` is later than
-`at`. The status command applies this; a wake then removes the ended set-aside.
+`at`. The status command applies this, and leaves an ended set-aside out of
+the `set_aside` it prints. The board page's Dismiss button makes the same
+set-aside, through a `dismissals` document.
 
 ## Stop
 

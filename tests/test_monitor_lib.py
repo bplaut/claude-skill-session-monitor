@@ -569,6 +569,49 @@ class Status(unittest.TestCase):
             self.assertEqual((sessions["local_a"]["state"], sessions["local_a"]["kind"]), ("you", "run finished"))
             self.assertEqual((sessions["local_b"]["state"], sessions["local_b"]["why"]), ("idle", "set aside"))
 
+    def test_a_dismissal_sets_a_row_aside_unless_the_session_has_moved_and_set_aside_is_pruned(self):
+        with tempfile.TemporaryDirectory() as state:
+            stored = {"setAside": {"local_old": {"at": "2026-11-10T09:00:00-05:00", "lastActivityAt": "t1"}}}
+            with open(os.path.join(state, "monitor.json"), "w") as f:
+                json.dump(stored, f)
+            for session in ("local_a", "local_stale", "local_old"):
+                self.write(state, session, {"ts": "2026-11-10T08:00:00-05:00", "kind": "stop", "text": "Waiting."})
+            at = "2026-11-10T10:00:00+00:00"
+            dismissed = {
+                "local_a": {"at": at, "lastActivityAt": "t1"},
+                "local_stale": {"at": at, "lastActivityAt": "t1"},  # the session spoke after the card was drawn
+                "local_gone": {"at": at, "lastActivityAt": "t1"},  # no longer in Active
+            }
+            report = monitor_lib.status(
+                state, active={"local_a": "t1", "local_stale": "t2", "local_old": "t2"}, dismissed=dismissed
+            )
+            sessions = report["sessions"]
+            self.assertEqual((sessions["local_a"]["state"], sessions["local_a"]["why"]), ("idle", "set aside"))
+            self.assertEqual(sessions["local_stale"]["state"], "read")
+            self.assertEqual(sessions["local_old"]["state"], "read")
+            self.assertEqual(report["set_aside"], {"local_a": {"at": at, "lastActivityAt": "t1"}})
+
+    def test_the_command_line_takes_dismissals_after_the_active_sessions(self):
+        with tempfile.TemporaryDirectory() as state:
+            active = ["--active", "local_a=t1=0"]
+            refused = (
+                ["--dismissed", "local_a=2026-11-10T10:00:00+00:00=t1"],  # no --active
+                active + ["--dismissed", "local_a=t1"],
+                active + ["--dismissed", "local_a=yesterday=t1"],  # a time the set-aside rule cannot compare
+                active + ["--dismissed", "not-a-session=2026-11-10T10:00:00+00:00=t1"],
+            )
+            for arguments in refused:
+                err = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                    self.assertEqual(monitor_lib.main(["monitor_lib.py", "status", state] + arguments), 2, arguments)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = monitor_lib.main(
+                    ["monitor_lib.py", "status", state] + active + ["--dismissed", "local_a=2026-11-10T10:00:00+00:00=t1"]
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out.getvalue())["sessions"]["local_a"]["why"], "set aside")
+
     def test_files_with_bad_names_are_ignored(self):
         with tempfile.TemporaryDirectory() as state:
             self.write(state, "not-a-session", {"ts": "t1", "kind": "stop"})

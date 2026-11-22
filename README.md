@@ -162,6 +162,10 @@ in it.
 | `/monitor done <part of a title>` | Sets that session's row aside until the session next speaks. |
 | `/monitor stop` | Stops the monitor. The board says so. |
 
+On the board page, a row that is on you or on a run has a **Dismiss** button,
+which does what `/monitor done` does for that row. The page shows the row as
+idle at once; the monitor applies it at its next wake.
+
 ### A board inside the app
 
 The app does not let a web page open a session, so the board page's links only
@@ -189,6 +193,9 @@ poller.
 - A session added to `Active` appears, and one archived or moved out of it
   leaves, at the monitor's next wake: the next time any watched session
   changes, or up to about 75 minutes away. `/monitor` does it at once.
+- A dismissal reaches the chat board at the monitor's next wake, which can be
+  up to about 75 minutes away: the watcher cannot see the page's database.
+  `/monitor` applies it at once.
 - A session's own scheduled loop tick is recorded as a reply from you, so it
   can clear that session's open question from the board until it asks again.
 - The app shows its usual "task finished" banner when the monitor ends a turn

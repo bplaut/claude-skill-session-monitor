@@ -52,7 +52,11 @@ h1 .n { color: var(--you); }
 span.title { color: var(--ink); }
 .what, .then { grid-column: 1 / -1; overflow-wrap: anywhere; }
 .then { color: var(--muted); }
-a:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+.dismiss { grid-column: 1 / -1; justify-self: start; margin-top: 2px; font: 500 11px/1.4 var(--mono); color: var(--muted);
+  background: transparent; border: 1px solid var(--line); padding: 1px 8px; cursor: pointer; }
+.dismiss:hover { color: var(--ink); border-color: var(--muted); }
+.dismiss:disabled { cursor: default; opacity: .6; }
+a:focus-visible, .dismiss:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
 .empty { padding: 18px 12px; color: var(--muted); }
 .foot { font-size: 12px; color: var(--faint); }
 </style>
@@ -73,7 +77,7 @@ a:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
   var RANK = { you: 0, run: 1, working: 2, idle: 3 };
   var LABEL = { you: 'on you', run: 'on a run', working: 'working', idle: 'idle' };
   var SESSION = /^local_[A-Za-z0-9-]+$/;
-  var cards = [], meta = null, confirmed = false, storeNote = '';
+  var cards = [], meta = null, dismissals = {}, confirmed = false, storeNote = '', actionNote = '', db = null;
 
   function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
   function hhmm(ms) { var d = new Date(ms); return ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2); }
@@ -85,7 +89,25 @@ a:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
     if (m < 2880) return Math.floor(m / 60) + 'h';
     return Math.floor(m / 1440) + 'd';
   }
-  function stateOf(c) { return RANK.hasOwnProperty(c.state) ? c.state : 'idle'; }
+  // A dismissal counts only against the card it was clicked on: once the session has moved,
+  // the monitor discards it, and the page must not hide the newer state meanwhile.
+  function dismissedAt(c) {
+    var d = dismissals[c.sessionId];
+    return d && (c.state === 'you' || c.state === 'run') && c.lastActivityAt && d.lastActivityAt === c.lastActivityAt ? d.at : null;
+  }
+  function stateOf(c) { return dismissedAt(c) ? 'idle' : RANK.hasOwnProperty(c.state) ? c.state : 'idle'; }
+  // The monitor's Python reads `at` with fromisoformat, which needs a numeric offset, not "Z".
+  function nowIso() { return new Date().toISOString().slice(0, 19) + '+00:00'; }
+  function dismiss(c, button) {
+    button.disabled = true;
+    db.doc('dismissals/' + c.sessionId).set({ at: nowIso(), lastActivityAt: c.lastActivityAt }).then(function () {
+      actionNote = '';
+    }, function (e) {
+      button.disabled = false;
+      actionNote = 'Could not dismiss ' + String(c.title || c.sessionId) + ' (' + String(e && e.code) + '). Try again.';
+      render();
+    });
+  }
 
   function render() {
     var you = cards.filter(function (c) { return stateOf(c) === 'you'; }).length;
@@ -111,6 +133,7 @@ a:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
     else if (unreadable) text = 'Stale: the board has no readable next-check time. Type /monitor in the monitor session.';
     else if (late) text = 'Stale: last checked ' + String(meta.checkedAt) + '. Type /monitor in the monitor session.';
     else if (storeNote) text = storeNote;
+    else if (actionNote) text = actionNote;
     else if (meta && meta.note) text = String(meta.note);
     else if (clusterDown) text = 'cluster unreadable since ' + (clusterMs > 0 ? hhmm(clusterMs) : 'the start') + ': is the poller running?';
     banner.hidden = !text; banner.textContent = text;
@@ -143,15 +166,27 @@ a:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
       else if (state === 'run' && c.asOf) stamp = 'as of ' + String(c.asOf);
       else if (state === 'run') stamp = clusterOld ? 'cluster unread' : 'as of ' + hhmm(clusterMs);
       main.appendChild(el('span', 'stamp', stamp));
-      if (c.what) main.appendChild(el('span', 'what', String(c.what)));
-      if (c.then) main.appendChild(el('span', 'then', String(c.then)));
+      var at = dismissedAt(c);
+      if (at) {
+        main.appendChild(el('span', 'what', 'Dismissed by you at ' + hhmm(Date.parse(at)) + '; the monitor applies it at its next check.'));
+      } else {
+        if (c.what) main.appendChild(el('span', 'what', String(c.what)));
+        if (c.then) main.appendChild(el('span', 'then', String(c.then)));
+        if ((state === 'you' || state === 'run') && SESSION.test(id) && c.lastActivityAt && db) {
+          var button = el('button', 'dismiss', 'Dismiss');
+          button.type = 'button'; button.id = 'dismiss-' + id;
+          button.title = 'Move this row to idle until the session does something new';
+          button.addEventListener('click', function () { dismiss(c, button); });
+          main.appendChild(button);
+        }
+      }
       row.appendChild(main);
       if (c.detail) row.appendChild(el('div', 'detail', String(c.detail)));
       rows.appendChild(row);
     });
   }
 
-  var db = window.claude && window.claude.use ? await window.claude.use('db') : null;
+  db = window.claude && window.claude.use ? await window.claude.use('db') : null;
   if (!db) { storeNote = 'This view cannot reach the board\'s data. Open the page on claude.ai in a browser.'; render(); return; }
   var slow = setTimeout(function () { if (!confirmed) { storeNote = 'No answer from the board\'s data after 10 seconds; this may be out of date.'; render(); } }, 10000);
   var broken = false;
@@ -160,6 +195,11 @@ a:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
   db.collection('cards').onSnapshot(function (snap) {
     cards = snap.docs.map(function (d) { return Object.assign({ id: d.id }, d.data() || {}); });
     got(snap.metadata.fromCache); render();
+  }, failed);
+  db.collection('dismissals').onSnapshot(function (snap) {
+    dismissals = {};
+    snap.docs.forEach(function (d) { dismissals[d.id] = d.data() || {}; });
+    render();
   }, failed);
   db.doc('meta/board').onSnapshot(function (s) {
     meta = s.exists ? s.data() : null; got(s.metadata.fromCache); render();

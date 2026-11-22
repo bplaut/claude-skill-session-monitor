@@ -527,7 +527,7 @@ def times():
     }
 
 
-def status(state, active=None, running=()):
+def status(state, active=None, running=(), dismissed=None):
     """Everything the monitor needs from the state directory, as one dict.
 
     Marks what it read as seen: `changed` is true for a session whose file
@@ -544,6 +544,12 @@ def status(state, active=None, running=()):
     `moved` (see `compare_with_rows`), and gives every listed session, with or
     without a hook file, its `state`, `kind` and `why` (see `row_state`);
     `running` holds the listed sessions whose `isRunning` is true.
+
+    `dismissed` maps sessions the user dismissed on the board page to a
+    set-aside (`at`, and the `lastActivityAt` of the card they clicked); each
+    replaces any stored set-aside for its session. With `active` given, the
+    report's `set_aside` is every set-aside that still holds, the dict the
+    monitor stores next.
 
     `checked_at`, `next_by` and `cluster_ok_at` are the values to write on the
     board as they stand, so the monitor never has to compute a time.
@@ -608,12 +614,15 @@ def status(state, active=None, running=()):
     if active is not None:
         stored_monitor = read_json(os.path.join(state, "monitor.json"), {})
         rows = stored_monitor.get("rows", {})
-        set_asides = stored_monitor.get("setAside", {})
+        set_asides = dict(stored_monitor.get("setAside", {}), **(dismissed or {}))
         report.update(compare_with_rows(active, rows))
+        report["set_aside"] = {}
         for session, items in sessions.items():
             items.update(
                 row_state(items, session in running, rows.get(session, {}), set_asides.get(session), active[session], clusters)
             )
+            if items["why"] == "set aside":
+                report["set_aside"][session] = set_asides[session]
     return report
 
 
@@ -653,6 +662,26 @@ def parse_active(arguments):
     return active, running
 
 
+def parse_dismissed(arguments):
+    """The `--dismissed` arguments, each `<session id>=<at>=<lastActivityAt>`, as set-asides.
+
+    `at` must be an ISO time with an offset: the set-aside rule compares it with
+    later questions' times, and an unreadable one would end the set-aside at once.
+    """
+    dismissed = {}
+    for argument in arguments:
+        parts = argument.split("=")
+        ok = len(parts) == 3 and SESSION_ID.match(parts[0]) and parts[2]
+        try:
+            ok = ok and datetime.datetime.fromisoformat(parts[1]).tzinfo is not None
+        except (IndexError, ValueError):
+            ok = False
+        if not ok:
+            raise ValueError("%r is not <session id>=<ISO time with offset>=<lastActivityAt>" % argument)
+        dismissed[parts[0]] = {"at": parts[1], "lastActivityAt": parts[2]}
+    return dismissed
+
+
 def pending_changes(state):
     """Names of what has changed past the monitor's stored offsets: session ids, and "jobs".
 
@@ -675,11 +704,12 @@ def pending_changes(state):
 
 
 USAGE = """usage:
-  monitor_lib.py status <state-dir> [--active id=lastActivityAt=isRunning ...]
+  monitor_lib.py status <state-dir> [--active id=lastActivityAt=isRunning ... [--dismissed id=at=lastActivityAt ...]]
         print the state as JSON and mark it seen; --active takes every session the monitor shows,
         each with its lastActivityAt and isRunning (0 or 1) from the session list: the report
         covers them, gives each its state, says which have departed, are new or have moved,
-        and the watcher watches them
+        and the watcher watches them; --dismissed takes each dismissal from the board page,
+        with its click time and the lastActivityAt on the card
   monitor_lib.py times                               print the board's stamp values for now, touching nothing
   monitor_lib.py pending <state-dir>                 print what changed since the last status
   monitor_lib.py record-jobs <state-dir> <context>   store a `kubectl get vcjob -o json` listing from stdin
@@ -688,12 +718,15 @@ USAGE = """usage:
 
 def main(argv):
     if len(argv) >= 3 and argv[1] == "status" and (len(argv) == 3 or argv[3] == "--active"):
+        rest = argv[4:]
+        cut = rest.index("--dismissed") if "--dismissed" in rest else len(rest)
         try:
-            active, running = parse_active(argv[4:]) if len(argv) > 3 else (None, set())
+            active, running = parse_active(rest[:cut]) if len(argv) > 3 else (None, set())
+            dismissed = parse_dismissed(rest[cut + 1 :])
         except ValueError as error:
             sys.stderr.write("status: %s\n%s" % (error, USAGE))
             return 2
-        json.dump(status(argv[2], active, running), sys.stdout, separators=(",", ":"))
+        json.dump(status(argv[2], active, running, dismissed), sys.stdout, separators=(",", ":"))
         print()
     elif len(argv) >= 2 and argv[1] == "times":
         json.dump(times(), sys.stdout, separators=(",", ":"))
