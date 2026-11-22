@@ -3,11 +3,11 @@
 
 The monitor session runs this in the background. Each line printed wakes it:
 
-  CHANGED   hook files or the job events have grown past what the monitor last read
+  CHANGED   watched hook files have grown past what the monitor's last wake read
   TICK      a heartbeat; its default period outlasts the Monitor tool's
             30-minute cap, so in use the watcher's expiry notice is the heartbeat
 
-A line never names what changed: the monitor's status command reports that,
+A line never names what changed: the monitor's wake command works that out,
 and a named session invites the monitor to check that session alone.
 
 It only reads inside the state directory and uses no network.

@@ -2,8 +2,7 @@
 
 A Claude Code skill for the Claude desktop app. One dedicated session, the
 monitor, watches your other sessions and keeps a board page that shows which
-are waiting on you and what each needs, which are waiting on a run, and which
-are working or idle.
+are waiting on you and what each needs, and which are working or idle.
 
 ## The flow
 
@@ -11,22 +10,23 @@ are working or idle.
    session is waiting on (its next-step-box question, a permission prompt),
    when its turns start and end, and what each turn's closing message said, to
    `<state>/hooks/<session id>.jsonl`.
-2. **`poller.sh`** runs in a terminal tab. Every minute it lists your cluster
-   jobs into `<state>/jobs.json` and appends job transitions to
-   `<state>/events.log`.
-3. **`watch.py`** runs in the background of the monitor session. It prints a
-   line, which wakes the monitor, when a watched hook file or the events log
-   grows. The Monitor tool stops it every 30 minutes; the monitor restarts it,
-   and also runs a wake if its last one was over 45 minutes ago.
-4. **`SKILL.md`** is the `/monitor` procedure the monitor session follows on
-   each wake: read the state with `monitor_lib.py status`, which decides each
-   session's state wherever a rule can, decide the rest from each session's
-   closing message, write changed rows to the board, and print the board in
-   chat when a row changed.
-5. **`board.html`** is the board page. The monitor writes rows into its
-   database and the open page redraws itself.
+2. **`watch.py`** runs in the background of the monitor session. It prints a
+   line, which wakes the monitor, when a watched hook file grows. The Monitor
+   tool stops it every 30 minutes; the monitor restarts it, and also runs a
+   wake if its last one was over 45 minutes ago.
+3. **`SKILL.md`** is the `/monitor` procedure the monitor session follows. On
+   each wake it lists the Active sessions, saves the board page's dismissals
+   into `<state>/inbox`, and passes the session list to `monitor_lib.py wake`.
+   That command decides every row from the hook records, writes all of the
+   monitor's state, and prints the board document to publish, the monitor's
+   title, and the chat table when a row changed. `start` and `stop` record the
+   watcher and the monitor's owner.
+4. **`board.html`** is the board page. The monitor writes the whole board as
+   one document, `board/current`, and the open page redraws itself. A
+   Dismiss click writes a document to `dismissals`, which the next wake
+   applies; the page deletes it once the board lists it as seen.
 
-`monitor_lib.py` holds the deterministic parts the scripts share.
+`monitor_lib.py` holds the code the hook, the watcher and the commands share.
 
 ## Setup
 
@@ -40,11 +40,6 @@ You need:
 - `/usr/bin/python3`, version 3.9 or later (`xcode-select --install` provides it).
 - A sidebar group named `Active` in the app. The monitor shows the sessions in
   that group.
-- For the poller only: `kubectl` contexts for FAR.AI's Flamingo clusters and
-  `FLAMINGO_USERNAME` set in your shell. The poller reads the
-  `u-eval-awareness` namespace; change that in `poller.sh` if your jobs run in
-  another. Without the poller everything else works, and rows that wait on a
-  run say "cluster unread".
 
 ### 1. Clone, and pick a state folder
 
@@ -52,7 +47,7 @@ You need:
 git clone git@github.com:bplaut/claude-skill-session-monitor.git ~/claude-skill-session-monitor
 ```
 
-The state folder holds the hook records and the job list. It must be inside
+The state folder holds the hook records and the monitor's own records. It must be inside
 the folder the monitor session will run in, because a session's sandbox can
 only write there. If that folder is a git checkout, pick a path the checkout
 ignores. The steps below call the session's folder `<project>` and use
@@ -90,11 +85,11 @@ Commit steps 2 and 3 in your clone, so a later `git pull` merges around them.
 
 ### 4. Install the skill
 
-The hook and the poller run outside the sandbox, so they run from a copy that
+The hook runs outside the sandbox, so it runs from a copy that
 sandboxed sessions cannot edit. Copy, never symlink:
 
 ```bash
-mkdir -p ~/.claude/skills/monitor && cp SKILL.md board.html hook.py monitor_lib.py poller.sh watch.py ~/.claude/skills/monitor/
+mkdir -p ~/.claude/skills/monitor && cp SKILL.md board.html hook.py monitor_lib.py watch.py ~/.claude/skills/monitor/
 ```
 
 ### 5. Add the hooks
@@ -108,19 +103,7 @@ have, keeps the previous file as `settings.json.before-monitor`, and changes
 nothing if the file does not parse or the entries are already there. Sessions
 that are already running pick the hooks up without a restart.
 
-### 6. Start the poller
-
-In a terminal tab, not from a Claude session: the cluster sign-in can only
-refresh outside the sandbox. Skip this step if you have no cluster jobs.
-
-```bash
-~/.claude/skills/monitor/poller.sh "$HOME/<project>/.session-monitor"
-```
-
-It polls three clusters by default; name the contexts you want after the state
-folder to poll others.
-
-### 7. Start the monitor
+### 6. Start the monitor
 
 Create a new session in `<project>`, after step 4 so that it sees the skill.
 Pin it, put it in auto mode, and leave its title alone: the monitor titles
@@ -134,7 +117,7 @@ mid-tier model is enough. Then type:
 It replies with the board as a table. From then on it runs by itself, and
 prints the table again each time a row changes.
 
-### 8. Open the board
+### 7. Open the board
 
 Open the board's link in a browser window and leave it beside the app. Each
 row says what the session needs and, to the right in a wide window or
@@ -162,7 +145,7 @@ in it.
 | `/monitor done <part of a title>` | Sets that session's row aside until the session next speaks. |
 | `/monitor stop` | Stops the monitor. The board says so. |
 
-On the board page, a row that is on you or on a run has a **Dismiss** button,
+On the board page, a row that is on you has a **Dismiss** button,
 which does what `/monitor done` does for that row. The page shows the row as
 idle at once; the monitor applies it at its next wake.
 
@@ -183,8 +166,7 @@ which reloads the procedure.
 ## Uninstalling
 
 Copy `~/.claude/settings.json.before-monitor` back over
-`~/.claude/settings.json`, delete `~/.claude/skills/monitor`, and stop the
-poller.
+`~/.claude/settings.json` and delete `~/.claude/skills/monitor`.
 
 ## Limits
 
@@ -196,6 +178,14 @@ poller.
 - A dismissal reaches the chat board at the monitor's next wake, which can be
   up to about 75 minutes away: the watcher cannot see the page's database.
   `/monitor` applies it at once.
+- A wake cut off after its command ran prints no chat table, and the next
+  wake sees nothing new to print. The next row change, or a typed `/monitor`,
+  prints it again.
+- When a wake cannot list the Active group, the board keeps its last rows with
+  a note, and further changes in the sessions that woke it go unannounced
+  until another session changes, the watcher's next expiry, or `/monitor`.
+- A session waiting on a run shows as idle, with its own recap. When the run
+  ends, the session's waiter wakes it, and its question puts it on you.
 - A session's own scheduled loop tick is recorded as a reply from you, so it
   can clear that session's open question from the board until it asks again.
 - The app shows its usual "task finished" banner when the monitor ends a turn

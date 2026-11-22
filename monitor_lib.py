@@ -1,8 +1,10 @@
 #!/usr/bin/python3
 """Deterministic helpers for the session monitor.
 
-Used by hook.py (which Claude Code runs in every session), by poller.sh, by
-watch.py, and by the monitor session through the command line at the bottom.
+Used by hook.py (which Claude Code runs in every session), by watch.py, and
+by the monitor session through the commands at the bottom: `wake` decides
+every board row from the hook records and writes all of the monitor's state,
+so the monitor session only carries data between the app's tools and it.
 Standard library only, and Python 3.9 syntax, because the hook runs under the
 system interpreter.
 """
@@ -23,11 +25,6 @@ BOX_TOOL = "mcp__ccd_turn__wrap_up"
 # the openings of such prompts; a prompt that starts with one is not the user.
 AUTOMATED_PROMPT_PREFIXES = ("<task-notification", "[SYSTEM NOTIFICATION", "<system-reminder", "<agent-message")
 
-FINISHED = "Completed"
-FAILED = ("Failed", "Aborted", "Terminated")
-# "Gone" is this module's own phase for a job that vanished while running.
-ENDED = (FINISHED, "Gone") + FAILED
-
 # One record is written with a single write call; this keeps it small enough
 # that appends from several processes cannot interleave.
 RECORD_LIMIT = 4096
@@ -42,14 +39,17 @@ REPLY_HEAD = 200
 CLOSING_LIMIT = 1500
 CLOSING_HEAD = 500
 
-# How long a job stays in the stored listing after the cluster drops it, so a
-# session waiting on it can still be told how it ended.
-KEEP_ENDED = datetime.timedelta(hours=24)
+# How much of a closing message an idle row shows when its turn left no recap.
+# Sessions put their main point first, so the row keeps the start.
+IDLE_CLOSING = 200
 
 # The board treats a check as overdue once this long has passed without one.
 # An idle monitor wakes on the first watcher expiry more than 45 minutes after
 # its last wake, and the watcher expires every 30 minutes, so up to 75 minutes.
 NEXT_CHECK = datetime.timedelta(minutes=80)
+
+# The records that start a turn: the user's message, or an automated prompt.
+TURN_STARTS = ("reply", "auto")
 
 ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
@@ -263,14 +263,15 @@ def turn_state(records):
     A prompt (the user's or an automated one) starts a turn and a stop ends
     it. The hook writes these as they happen, so this is ahead of the app's
     session list, which can still report a turn as running just after its
-    stop.
+    stop. An in-flight turn the user started carries the start of their
+    message as `head`.
     """
     for record in reversed(records):
         kind = record.get("kind")
         if kind == "stop":
             return {"state": "ended", "since": record.get("ts")}
-        if kind in ("reply", "auto"):
-            return {"state": "in_flight", "since": record.get("ts")}
+        if kind in TURN_STARTS:
+            return {"state": "in_flight", "since": record.get("ts"), "head": record.get("head") if kind == "reply" else None}
     return None
 
 
@@ -281,12 +282,8 @@ def open_items(records):
     reply follows it. The prompt is the latest permission prompt still open.
     The turn is whether the session is mid-turn.
 
-    The recap and asked say where the session stands, whether or not it is
-    waiting: the session's latest summary of its own work, and the start of
-    the user's latest message to it, each with its time so the reader can
-    tell which came last. The closing is what the session said as its latest
-    turn ended; a turn that ended with no text leaves none, since an earlier
-    one would be stale.
+    The recap is the session's latest summary of its own work, whether or
+    not it is waiting.
     """
     question = None
     recap = None
@@ -302,22 +299,7 @@ def open_items(records):
     prompt = open_prompt(records)
     if prompt is not None:
         prompt = {key: prompt.get(key) for key in ("tool_name", "text", "ts")}
-    asked = None
-    replies = [r for r in records if r.get("kind") == "reply"]
-    if replies and replies[-1].get("head"):
-        asked = {"text": replies[-1]["head"], "ts": replies[-1].get("ts")}
-    closing = None
-    stops = [r for r in records if r.get("kind") == "stop"]
-    if stops and stops[-1].get("text"):
-        closing = {"text": stops[-1]["text"], "ts": stops[-1].get("ts")}
-    return {
-        "question": question,
-        "prompt": prompt,
-        "turn": turn_state(records),
-        "recap": recap,
-        "asked": asked,
-        "closing": closing,
-    }
+    return {"question": question, "prompt": prompt, "turn": turn_state(records), "recap": recap}
 
 
 # How long a turn can stay open with the session list saying it is not
@@ -356,43 +338,6 @@ def set_aside_holds(set_aside, activity, items):
     return not any(is_later(item.get("ts"), set_aside.get("at")) for item in opened)
 
 
-def job_phase(name, clusters):
-    """A recorded job's phase in the stored listings, or None if no cluster lists it."""
-    for cluster in clusters.values():
-        if name in cluster["jobs"]:
-            return cluster["jobs"][name]["phase"]
-    return None
-
-
-def row_state(items, running, row, set_aside, activity, clusters):
-    """A session's board state by the rules code can apply, tried in order.
-
-    `items` is the session's open_items (with the turn's age), `running` its
-    `isRunning`, `row` its stored row, `set_aside` its set-aside or None, and
-    `activity` its `lastActivityAt` now. The result's `state` is `read` when
-    only the session's own words can decide it (a hand-off, a run, or idle);
-    `why` says which rule made an `idle`.
-    """
-
-    def state(name, kind=None, why=None):
-        return {"state": name, "kind": kind, "why": why}
-
-    if set_aside and set_aside_holds(set_aside, activity, items):
-        return state("idle", why="set aside")
-    if items["question"]:
-        return state("you", "question")
-    if items["prompt"]:
-        return state("you", "prompt")
-    if is_mid_turn(items["turn"], running):
-        return state("working")
-    phases = [job_phase(name, clusters) for name in row.get("jobs") or []]
-    if phases and (any(p in FAILED for p in phases) or all(p in ENDED for p in phases)):
-        return state("you", "run finished")
-    if not items["closing"] and not items["recap"]:
-        return state("idle", why="no closing message")
-    return state("read")
-
-
 def seconds_since(ts, now):
     """Whole seconds from an ISO time to `now`, or None if `ts` is not one."""
     try:
@@ -402,28 +347,6 @@ def seconds_since(ts, now):
     if then.tzinfo is None:
         then = then.astimezone()
     return int((now - then).total_seconds())
-
-
-def diff_jobs(before, after):
-    """The transitions between two listings, each a dict of job name to phase.
-
-    A job that ended and was then cleaned up is not reported again, and a job
-    absent from both listings is nothing. A name that ended and shows up alive
-    again is a new job: launch stages reuse names.
-    """
-    events = []
-    for name, phase in after.items():
-        was = before.get(name)
-        if phase == FINISHED and was != FINISHED:
-            events.append(("DONE", name))
-        elif phase in FAILED and was not in FAILED:
-            events.append(("FAILED", name))
-        elif was is None or (was in ENDED and phase not in ENDED):
-            events.append(("NEW", name))
-    for name, was in before.items():
-        if name not in after and was not in ENDED:
-            events.append(("GONE", name))
-    return events
 
 
 def write_json(path, value):
@@ -442,305 +365,383 @@ def read_json(path, default):
         return default
 
 
-def record_jobs(state, context, kubectl_json, now=None):
-    """Store one cluster's job listing and append its transitions to events.log.
-
-    `kubectl_json` is the output of `kubectl get vcjob -o json`. Anything else
-    raises ValueError and leaves the stored listing and its `okAt` untouched,
-    which is how a failed read stays visible. The first listing of a cluster
-    reports nothing, since every job in it would look new.
-
-    A job the cluster no longer lists stays in the stored listing for a day
-    with how it ended: its last phase, or "Gone" if it vanished while running.
-    """
-    now = now or now_iso()
-    listing = json.loads(kubectl_json)
-    if not isinstance(listing, dict) or not isinstance(listing.get("items"), list):
-        raise ValueError("not a kubectl job listing")
-    listed = {}
-    for item in listing["items"]:
-        metadata = item.get("metadata") if isinstance(item, dict) else None
-        if not isinstance(metadata, dict) or not metadata.get("name"):
-            raise ValueError("a job in the listing has no name")
-        phase = ((item.get("status") or {}).get("state") or {}).get("phase") or "Unknown"
-        listed[metadata["name"]] = {"phase": phase, "created": metadata.get("creationTimestamp")}
-
-    jobs_path = os.path.join(state, "jobs.json")
-    stored = read_json(jobs_path, {"clusters": {}})
-    previous = stored["clusters"].get(context)
-    before = previous["jobs"] if previous else {}
-
-    jobs = {}
-    for name, job in listed.items():
-        if job["phase"] in ENDED:
-            was = before.get(name, {})
-            job["endedAt"] = was["endedAt"] if was.get("phase") == job["phase"] and "endedAt" in was else now
-        jobs[name] = job
-    for name, was in before.items():
-        if name in listed:
-            continue
-        if "endedAt" not in was:
-            jobs[name] = dict(was, phase=was["phase"] if was["phase"] in ENDED else "Gone", endedAt=now)
-        elif datetime.datetime.fromisoformat(now) - datetime.datetime.fromisoformat(was["endedAt"]) < KEEP_ENDED:
-            jobs[name] = was
-
-    if previous is not None:
-        events = diff_jobs(
-            {name: job["phase"] for name, job in before.items()},
-            {name: job["phase"] for name, job in listed.items()},
-        )
-        if events:
-            with open(os.path.join(state, "events.log"), "a") as log:
-                for event, name in events:
-                    log.write("%s %s %s %s\n" % (now, event, context, name))
-    stored["clusters"][context] = {"okAt": now, "jobs": jobs}
-    write_json(jobs_path, stored)
-
-
-def hook_files(state):
-    """Session id and path of each hook file, skipping names that are not session ids."""
-    directory = os.path.join(state, "hooks")
+def session_files(directory, extension):
+    """Session id and path of each `<session id><extension>` file in a folder, skipping any other name."""
     try:
         names = sorted(os.listdir(directory))
     except FileNotFoundError:
         return []
     found = []
     for name in names:
-        session, extension = os.path.splitext(name)
-        if extension == ".jsonl" and SESSION_ID.match(session):
+        session, ext = os.path.splitext(name)
+        if ext == extension and SESSION_ID.match(session):
             found.append((session, os.path.join(directory, name)))
     return found
 
 
+def hook_files(state):
+    """Session id and path of each hook file."""
+    return session_files(os.path.join(state, "hooks"), ".jsonl")
+
+
 def read_offsets(state):
+    """How far the last wake read each hook file, in bytes."""
     offsets = read_json(os.path.join(state, "offsets.json"), {})
-    return {"hooks": offsets.get("hooks", {}), "events": offsets.get("events", 0)}
+    return {"hooks": offsets.get("hooks", {})}
 
 
-def times():
-    """The board's stamp values for a check made now: a pure function of the clock."""
-    now = datetime.datetime.now().astimezone()
+def times(now=None):
+    """The board's stamp values for a check made at `now`."""
+    now = now or datetime.datetime.now().astimezone()
     return {
-        "now": now.isoformat(timespec="seconds"),
         "checked_at": now.strftime("%H:%M"),
         "next_by": (now + NEXT_CHECK).isoformat(timespec="seconds"),
     }
 
 
-def status(state, active=None, running=(), dismissed=None):
-    """Everything the monitor needs from the state directory, as one dict.
+def latest_turn(records):
+    """The recap and closing message of the latest turn: the one the latest stop record ends.
 
-    Marks what it read as seen: `changed` is true for a session whose file
-    gained complete records since the last call, and each job event is
-    reported once. The offsets stored are the ends of what was actually read,
-    so a record that lands during the call is reported by the next one.
-
-    `active` maps each session the monitor is showing to its `lastActivityAt`,
-    both as the app's session list gave them. Given, it limits the report to
-    those sessions and is stored as the watch list, so the watcher stops waking
-    the monitor for other sessions, the monitor's own among them: its turn ends
-    would otherwise wake it again without end. The report then also says which
-    stored rows have `departed`, which sessions are `new` and which have
-    `moved` (see `compare_with_rows`), and gives every listed session, with or
-    without a hook file, its `state`, `kind` and `why` (see `row_state`);
-    `running` holds the listed sessions whose `isRunning` is true.
-
-    `dismissed` maps sessions the user dismissed on the board page to a
-    set-aside (`at`, and the `lastActivityAt` of the card they clicked); each
-    replaces any stored set-aside for its session. With `active` given, the
-    report's `set_aside` is every set-aside that still holds, the dict the
-    monitor stores next.
-
-    `checked_at`, `next_by` and `cluster_ok_at` are the values to write on the
-    board as they stand, so the monitor never has to compute a time.
+    The recap counts only if its box lies inside that turn, with no turn start
+    (a `reply` or `auto` record) between the box and the stop; a turn that
+    ended without a box has none, and an older turn's recap would be stale.
     """
-    offsets = read_offsets(state)
-    os.makedirs(state, exist_ok=True)
-    if active is not None:
-        write_json(os.path.join(state, "watching.json"), sorted(active))
-    now = datetime.datetime.now().astimezone()
-    sessions = {}
-    for session, path in hook_files(state):
-        with open(path, "rb") as f:
-            records, end = read_records(f.read())
-        if active is None or session in active:
-            last = records[-1] if records else {}
-            items = open_items(records)
-            if items["turn"]:
-                items["turn"]["age_seconds"] = seconds_since(items["turn"]["since"], now)
-            sessions[session] = dict(
-                items,
-                changed=end > offsets["hooks"].get(session, 0),
-                last_kind=last.get("kind"),
-                last_ts=last.get("ts"),
-            )
-        offsets["hooks"][session] = end
-
-    if active is not None:
-        for session in active:
-            if session not in sessions:
-                sessions[session] = dict(open_items([]), changed=False, last_kind=None, last_ts=None)
-
-    job_events = []
-    try:
-        with open(os.path.join(state, "events.log"), "rb") as f:
-            # A log shorter than what was read before was replaced; start over.
-            if os.fstat(f.fileno()).st_size < offsets["events"]:
-                offsets["events"] = 0
-            f.seek(offsets["events"])
-            data = f.read()
-    except FileNotFoundError:
-        data = b""
-    end = data.rfind(b"\n") + 1
-    for line in data[:end].decode().splitlines():
-        parts = line.split()
-        if len(parts) == 4:
-            job_events.append(dict(zip(("ts", "event", "cluster", "job"), parts)))
-    offsets["events"] += end
-    write_json(os.path.join(state, "offsets.json"), offsets)
-
-    stored = read_json(os.path.join(state, "jobs.json"), {"clusters": {}})["clusters"]
-    clusters = {}
-    for context, cluster in stored.items():
-        jobs = {name: {k: v for k, v in job.items() if k != "created"} for name, job in cluster["jobs"].items()}
-        clusters[context] = {"okAt": cluster["okAt"], "jobs": jobs}
-    report = dict(
-        times(),
-        cluster_ok_at=max((c["okAt"] for c in clusters.values()), default=None),
-        sessions=sessions,
-        job_events=job_events,
-        clusters=clusters,
-    )
-    if active is not None:
-        stored_monitor = read_json(os.path.join(state, "monitor.json"), {})
-        rows = stored_monitor.get("rows", {})
-        set_asides = dict(stored_monitor.get("setAside", {}), **(dismissed or {}))
-        report.update(compare_with_rows(active, rows))
-        report["set_aside"] = {}
-        for session, items in sessions.items():
-            items.update(
-                row_state(items, session in running, rows.get(session, {}), set_asides.get(session), active[session], clusters)
-            )
-            if items["why"] == "set aside":
-                report["set_aside"][session] = set_asides[session]
-    return report
+    for index in range(len(records) - 1, -1, -1):
+        if records[index].get("kind") != "stop":
+            continue
+        recap = None
+        for earlier in reversed(records[:index]):
+            kind = earlier.get("kind")
+            if kind in TURN_STARTS:
+                break
+            if kind == "box":
+                recap = earlier.get("recap") or None
+                break
+        return recap, records[index].get("text")
+    return None, None
 
 
-def compare_with_rows(active, rows):
-    """How the sessions listed now differ from the rows the monitor stored at its last wake.
+def local_hhmm(ts):
+    """HH:MM of an ISO time with an offset, in this machine's time zone."""
+    return datetime.datetime.fromisoformat(ts).astimezone().strftime("%H:%M")
 
-    `departed` are stored rows whose session is no longer listed (archived, or
-    moved out of the group), `new` are listed sessions with no row, and `moved`
-    are sessions whose `lastActivityAt` differs from their row's. The monitor
-    works from these: a session missing from a list is easy to overlook when
-    comparing by eye.
+
+def decide_row(records, running, set_aside, activity, now):
+    """A session's board row, by the rules in order: set aside, question, prompt, mid-turn, idle.
+
+    `records` are the session's hook records, `running` its `isRunning`,
+    `set_aside` a set-aside that still holds or None, `activity` its
+    `lastActivityAt` and `now` the time the turn's age is measured from. Returns `state`, `what`,
+    `then`, `detail` and `since`.
     """
+    items = open_items(records)
+    if items["turn"]:
+        items["turn"]["age_seconds"] = seconds_since(items["turn"]["since"], now)
+    latest_recap = items["recap"]["text"] if items["recap"] else ""
+
+    def row(state, what, then="", detail="", since=activity):
+        return {"state": state, "what": what, "then": then, "detail": detail, "since": since}
+
+    if set_aside:
+        return row("idle", "Dismissed by you at %s." % local_hhmm(set_aside["at"]), detail=latest_recap)
+    question = items["question"]
+    if question:
+        what = '"%s"' % question["ask"] if question.get("ask") else "Waiting on you."
+        return row("you", what, " · ".join(question.get("actions") or []), question.get("recap") or "", question.get("ts"))
+    prompt = items["prompt"]
+    if prompt:
+        if prompt.get("tool_name") == "AskUserQuestion":
+            what = prompt.get("text") or ""
+        else:
+            what = "approve %s: %s" % (prompt.get("tool_name"), prompt.get("text") or "")
+        return row("you", what, detail=latest_recap, since=prompt.get("ts"))
+    # A turn the user started that has not ended, still running or interrupted:
+    # the row shows what they asked, so an older recap is not read as the latest word.
+    head = items["turn"] and items["turn"].get("head")
+    said = 'You said: "%s"' % head if head else ""
+    if is_mid_turn(items["turn"], running):
+        return row("working", "Mid-turn.", detail=said or latest_recap)
+    recap, closing = latest_turn(records)
+    if recap:
+        return row("idle", recap, detail=said)
+    if closing:
+        return row("idle", closing[:IDLE_CLOSING], detail=said)
+    return row("idle", "No recap or closing message recorded yet.", detail=said)
+
+
+def parse_sessions(text):
+    """The session lines on `wake`'s stdin, and the words of a `done` line or None.
+
+    Each session line is `<id>=<lastActivityAt>=<0|1>=<title>`, split on its
+    first three `=` so a title may hold `=` or be empty. Anything else raises
+    ValueError, so a slip in the list fails the wake before it writes anything.
+    """
+    sessions, done = [], None
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        if line.strip() == "done" or line.strip().startswith("done "):
+            done = line.strip()[len("done") :].strip()
+            continue
+        parts = line.split("=", 3)
+        if not (len(parts) == 4 and SESSION_ID.match(parts[0]) and parts[1] and parts[2] in ("0", "1")):
+            raise ValueError("%r is not <session id>=<lastActivityAt>=<0|1>=<title>" % line)
+        sessions.append({"id": parts[0], "lastActivityAt": parts[1], "running": parts[2] == "1", "title": parts[3]})
+    return sessions, done
+
+
+def read_inbox(state):
+    """The dismissals the board page wrote, as {session id: {at, lastActivityAt}}, with their paths.
+
+    Only the page writes them, so one that is not in its shape raises
+    ValueError naming the file: a page bug to fix, not a row to guess. Names
+    the page cannot have written, such as Finder's .DS_Store, are skipped.
+    """
+    dismissals, paths = {}, []
+    for session, path in session_files(os.path.join(state, "inbox", "dismissals"), ".json"):
+        try:
+            value = read_json(path, None)
+            ok = isinstance(value["lastActivityAt"], str) and datetime.datetime.fromisoformat(value["at"]).tzinfo is not None
+        except (TypeError, ValueError, KeyError):
+            ok = False
+        if not ok:
+            raise ValueError("%s is not a dismissal the board page writes" % path)
+        dismissals[session] = {"at": value["at"], "lastActivityAt": value["lastActivityAt"]}
+        paths.append(path)
+    return dismissals, paths
+
+
+def refusal(stored, me):
+    """Why this session may not run the monitor now, or None."""
+    if stored.get("owner") != me:
+        return "refused: another session (%s) owns the monitor; type /monitor to take it over" % stored.get("owner")
+    if stored.get("stopped"):
+        return "refused: the monitor was stopped at %s; type /monitor to start it" % stored["stopped"]
+    return None
+
+
+def board_document(rows, stamps, note=None, stopped=None, seen=()):
+    """The `board/current` document the page reads."""
     return {
-        "departed": sorted(s for s in rows if s not in active),
-        "new": sorted(s for s in active if s not in rows),
-        "moved": sorted(s for s in active if s in rows and rows[s].get("lastActivityAt") != active[s]),
+        "checkedAt": stamps["checked_at"],
+        "nextBy": stamps["next_by"],
+        "note": note,
+        "stopped": stopped,
+        "rows": [dict(row, sessionId=session) for session, row in rows.items()],
+        "seen": list(seen),
     }
 
 
-def parse_active(arguments):
-    """The `--active` arguments, each `<session id>=<lastActivityAt>=<isRunning as 0 or 1>`.
-
-    Returns the sessions with their `lastActivityAt`, and the set of those
-    running. Anything shorter is refused: the time changes from wake to wake,
-    so the monitor has to write the arguments from a fresh session list and
-    cannot repeat an earlier command, which would keep a session that has
-    since left.
-    """
-    active, running = {}, set()
-    for argument in arguments:
-        parts = argument.split("=")
-        if not (len(parts) == 3 and SESSION_ID.match(parts[0]) and parts[1] and parts[2] in ("0", "1")):
-            raise ValueError("%r is not <session id>=<lastActivityAt>=<0|1>" % argument)
-        active[parts[0]] = parts[1]
-        if parts[2] == "1":
-            running.add(parts[0])
-    return active, running
+def monitor_title(rows, stamps):
+    on_you = sum(1 for row in rows.values() if row["state"] == "you")
+    return "%d on you · %s · Monitor" % (on_you, local_hhmm(stamps["next_by"]))
 
 
-def parse_dismissed(arguments):
-    """The `--dismissed` arguments, each `<session id>=<at>=<lastActivityAt>`, as set-asides.
+def cell(text):
+    """Text that stays inside one markdown table cell."""
+    return " ".join(str(text or "").split()).replace("|", "\\|")
 
-    `at` must be an ISO time with an offset: the set-aside rule compares it with
-    later questions' times, and an unreadable one would end the set-aside at once.
-    """
-    dismissed = {}
-    for argument in arguments:
-        parts = argument.split("=")
-        ok = len(parts) == 3 and SESSION_ID.match(parts[0]) and parts[2]
+
+def chat_table(rows, stamps):
+    """The board as a chat message: a count line, then one row per session, on-you rows first."""
+    on_you = sum(1 for row in rows.values() if row["state"] == "you")
+    head = ("**%d on you**" % on_you) if on_you else "Nothing on you"
+    lines = [head + " · checked " + stamps["checked_at"], "", "| | Session | What it needs | Where it stands |", "|---|---|---|---|"]
+    order = {"you": 0, "working": 1, "idle": 2}
+
+    def when(item):
         try:
-            ok = ok and datetime.datetime.fromisoformat(parts[1]).tzinfo is not None
-        except (IndexError, ValueError):
-            ok = False
-        if not ok:
-            raise ValueError("%r is not <session id>=<ISO time with offset>=<lastActivityAt>" % argument)
-        dismissed[parts[0]] = {"at": parts[1], "lastActivityAt": parts[2]}
-    return dismissed
+            return datetime.datetime.fromisoformat(item[1]["since"].replace("Z", "+00:00")).timestamp()
+        except (TypeError, ValueError):
+            return 0
+
+    ordered = sorted(rows.items(), key=lambda item: (order[item[1]["state"]], -when(item)))
+    for session, row in ordered:
+        link = "[%s](#%s)" % (cell(row["title"]) or session, session)
+        if row["state"] == "you":
+            needs = [row["what"], row["then"]]
+            try:
+                needs.append("waiting since " + local_hhmm(row["since"]))
+            except (TypeError, ValueError):
+                pass
+            label, link = "🔴 **on you**", "**%s**" % link
+        else:
+            needs, label = [row["what"]], row["state"]
+        lines.append("| %s | %s | %s | %s |" % (label, link, cell(" · ".join(part for part in needs if part)), cell(row["detail"])))
+    return "\n".join(lines)
+
+
+def wake(state, text, show=False, me=None, now=None):
+    """One wake: decide every row from the hook records and write all state. Returns what to print.
+
+    `text` is the session list on stdin (see parse_sessions). `show` prints the
+    chat table even when nothing changed. `me` is this session's id, by default
+    from CLAUDE_CODE_HOST_SESSION_ID. Raises ValueError, writing nothing, on a
+    malformed line or dismissal.
+    """
+    me = me if me is not None else os.environ.get("CLAUDE_CODE_HOST_SESSION_ID")
+    now = now or datetime.datetime.now().astimezone()
+    sessions, done = parse_sessions(text)
+    monitor_path = os.path.join(state, "monitor.json")
+    stored = read_json(monitor_path, {})
+    refused = refusal(stored, me)
+    if refused:
+        return refused
+    stamps = times(now)
+    board_path = os.path.join(state, "out", "board.json")
+    os.makedirs(os.path.dirname(board_path), exist_ok=True)
+    stored_rows = stored.get("rows", {})
+
+    if not sessions and stored_rows:
+        # A failed session list, not an empty Active group: keep the last rows.
+        write_json(board_path, board_document(stored_rows, stamps, note="could not list the Active group"))
+        lines = ["file_path: %s" % board_path, "title: %s" % monitor_title(stored_rows, stamps)]
+        if done is not None:
+            lines.append("done: could not list the Active group, so nothing was set aside")
+        if show:
+            lines += ["chat:", chat_table(stored_rows, stamps)]
+        return "\n".join(lines)
+
+    dismissals, inbox = read_inbox(state)
+    set_asides = dict(stored.get("setAside", {}))
+    for session, dismissal in dismissals.items():
+        kept = set_asides.get(session)
+        if not (kept and is_later(kept["at"], dismissal["at"])):
+            set_asides[session] = dismissal
+    lines = []
+    if done is not None:
+        matches = [s for s in sessions if done and done.lower() in s["title"].lower()]
+        if len(matches) == 1:
+            set_asides[matches[0]["id"]] = {"at": now.isoformat(timespec="seconds"), "lastActivityAt": matches[0]["lastActivityAt"]}
+            lines.append("done: set aside %s" % matches[0]["title"])
+        else:
+            names = "; ".join(s["title"] for s in matches) or "none"
+            lines.append("done: %d sessions contain %r, so none was set aside: %s" % (len(matches), done, names))
+
+    offsets = read_offsets(state)
+    records = {}
+    for session, path in hook_files(state):
+        with open(path, "rb") as f:
+            records[session], offsets["hooks"][session] = read_records(f.read())
+    rows, kept_asides = {}, {}
+    for s in sessions:
+        session_records = records.get(s["id"], [])
+        aside = set_asides.get(s["id"])
+        if aside and set_aside_holds(aside, s["lastActivityAt"], open_items(session_records)):
+            kept_asides[s["id"]] = aside
+        else:
+            aside = None
+        row = decide_row(session_records, s["running"], aside, s["lastActivityAt"], now)
+        rows[s["id"]] = dict(row, title=s["title"], lastActivityAt=s["lastActivityAt"])
+
+    seen = [{"id": session, "at": dismissal["at"]} for session, dismissal in dismissals.items()]
+    write_json(board_path, board_document(rows, stamps, seen=seen))
+    write_json(os.path.join(state, "watching.json"), sorted(rows))
+    write_json(os.path.join(state, "offsets.json"), offsets)
+    write_json(monitor_path, dict(stored, rows=rows, setAside=kept_asides, lastWake=now.isoformat(timespec="seconds")))
+    for path in inbox:
+        os.remove(path)
+
+    visible = ("state", "what", "then", "detail")
+    changed = set(rows) != set(stored_rows) or any(
+        tuple(row[key] for key in visible) != tuple(stored_rows[session].get(key) for key in visible)
+        for session, row in rows.items()
+    )
+    lines = ["file_path: %s" % board_path, "title: %s" % monitor_title(rows, stamps)] + lines
+    if changed or show:
+        lines += ["chat:", chat_table(rows, stamps)]
+    return "\n".join(lines)
+
+
+# The monitor wakes at a watcher expiry only when its last wake is older than
+# this, so an idle monitor wakes about hourly.
+DUE_AFTER = datetime.timedelta(minutes=45)
+
+
+def start(state, task_id, take=False, me=None, now=None):
+    """Record the watcher the monitor session just started. Returns what to print.
+
+    With `take` (a typed /monitor) this session becomes the owner and a stop is
+    cleared. Without it (a watcher expiry) another owner or a stop refuses, and
+    nothing is written, so an old session's expiring watcher cannot take the
+    monitor back.
+    """
+    me = me if me is not None else os.environ.get("CLAUDE_CODE_HOST_SESSION_ID")
+    now = now or datetime.datetime.now().astimezone()
+    path = os.path.join(state, "monitor.json")
+    stored = read_json(path, {})
+    lines = []
+    if take:
+        if stored.get("owner") and stored["owner"] != me:
+            lines.append("took over from %s" % stored["owner"])
+        stored = dict(stored, owner=me, stopped=None)
+    else:
+        refused = refusal(stored, me)
+        if refused:
+            return refused
+    previous = stored.get("watcherTaskId")
+    if previous and previous != task_id:
+        lines.append("previous: %s" % previous)
+    last = stored.get("lastWake")
+    if not last or seconds_since(last, now) > DUE_AFTER.total_seconds():
+        lines.append("due")
+    os.makedirs(state, exist_ok=True)
+    write_json(path, dict(stored, watcherTaskId=task_id))
+    return "\n".join(lines)
+
+
+def stop(state, now=None):
+    """Mark the monitor stopped and write the last published board with that said. Returns what to print."""
+    now = now or datetime.datetime.now().astimezone()
+    path = os.path.join(state, "monitor.json")
+    stored = read_json(path, {})
+    stopped = now.strftime("%H:%M")
+    write_json(path, dict(stored, stopped=stopped))
+    board_path = os.path.join(state, "out", "board.json")
+    os.makedirs(os.path.dirname(board_path), exist_ok=True)
+    board = read_json(board_path, None) or board_document(stored.get("rows", {}), times(now))
+    write_json(board_path, dict(board, stopped=stopped))
+    return "file_path: %s\nwatcher: %s" % (board_path, stored.get("watcherTaskId"))
 
 
 def pending_changes(state):
-    """Names of what has changed past the monitor's stored offsets: session ids, and "jobs".
+    """Session ids whose hook files grew past the offsets the last wake stored.
 
-    Read-only, so the watcher can call it as often as it likes. Once the
-    monitor has stored a watch list, sessions outside it are not reported.
+    Read-only, so the watcher can call it as often as it likes. Once a wake has
+    stored a watch list, sessions outside it are not reported.
     """
     offsets = read_offsets(state)
     watching = read_json(os.path.join(state, "watching.json"), None)
-    pending = [
+    return [
         s
         for s, path in hook_files(state)
         if (watching is None or s in watching) and os.path.getsize(path) > offsets["hooks"].get(s, 0)
     ]
-    try:
-        if os.path.getsize(os.path.join(state, "events.log")) != offsets["events"]:
-            pending.append("jobs")
-    except FileNotFoundError:
-        pass
-    return pending
 
 
 USAGE = """usage:
-  monitor_lib.py status <state-dir> [--active id=lastActivityAt=isRunning ... [--dismissed id=at=lastActivityAt ...]]
-        print the state as JSON and mark it seen; --active takes every session the monitor shows,
-        each with its lastActivityAt and isRunning (0 or 1) from the session list: the report
-        covers them, gives each its state, says which have departed, are new or have moved,
-        and the watcher watches them; --dismissed takes each dismissal from the board page,
-        with its click time and the lastActivityAt on the card
-  monitor_lib.py times                               print the board's stamp values for now, touching nothing
-  monitor_lib.py pending <state-dir>                 print what changed since the last status
-  monitor_lib.py record-jobs <state-dir> <context>   store a `kubectl get vcjob -o json` listing from stdin
+  monitor_lib.py wake <state-dir> [--print]     one wake; the Active sessions on stdin, one per line:
+                                                <id>=<lastActivityAt>=<0|1>=<title>, and optionally done <words>
+  monitor_lib.py start <state-dir> <task id> [--take]
+                                                record the watcher; --take makes this session the monitor
+  monitor_lib.py stop <state-dir>               stop the monitor and write the stopped board
 """
 
 
 def main(argv):
-    if len(argv) >= 3 and argv[1] == "status" and (len(argv) == 3 or argv[3] == "--active"):
-        rest = argv[4:]
-        cut = rest.index("--dismissed") if "--dismissed" in rest else len(rest)
-        try:
-            active, running = parse_active(rest[:cut]) if len(argv) > 3 else (None, set())
-            dismissed = parse_dismissed(rest[cut + 1 :])
-        except ValueError as error:
-            sys.stderr.write("status: %s\n%s" % (error, USAGE))
+    command = argv[1] if len(argv) > 1 else None
+    try:
+        if command == "wake" and len(argv) in (3, 4) and argv[3:] in ([], ["--print"]):
+            print(wake(argv[2], sys.stdin.read(), show=argv[3:] == ["--print"]))
+        elif command == "start" and len(argv) in (4, 5) and argv[4:] in ([], ["--take"]):
+            print(start(argv[2], argv[3], take=argv[4:] == ["--take"]))
+        elif command == "stop" and len(argv) == 3:
+            print(stop(argv[2]))
+        else:
+            sys.stderr.write(USAGE)
             return 2
-        json.dump(status(argv[2], active, running, dismissed), sys.stdout, separators=(",", ":"))
-        print()
-    elif len(argv) >= 2 and argv[1] == "times":
-        json.dump(times(), sys.stdout, separators=(",", ":"))
-        print()
-    elif len(argv) >= 3 and argv[1] == "pending":
-        print(" ".join(pending_changes(argv[2])))
-    elif len(argv) >= 4 and argv[1] == "record-jobs":
-        try:
-            record_jobs(argv[2], argv[3], sys.stdin.read())
-        except ValueError as error:
-            sys.stderr.write("record-jobs: %s\n" % error)
-            return 1
-    else:
-        sys.stderr.write(USAGE)
+    except ValueError as error:
+        sys.stderr.write("%s: %s\n%s" % (command, error, USAGE))
         return 2
     return 0
 
