@@ -43,6 +43,9 @@ CLOSING_HEAD = 500
 # Sessions put their main point first, so the row keeps the start.
 IDLE_CLOSING = 200
 
+# A markdown link, whose text is kept and its target dropped.
+MARKDOWN_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+
 # The board treats a check as overdue once this long has passed without one.
 # An idle monitor wakes on the first watcher expiry more than 45 minutes after
 # its last wake, and the watcher expires every 30 minutes, so up to 75 minutes.
@@ -426,6 +429,23 @@ def local_hhmm(ts):
     return datetime.datetime.fromisoformat(ts).astimezone().strftime("%H:%M")
 
 
+def short_closing(text):
+    """A closing message as plain text for an idle row: markdown removed, at most IDLE_CLOSING characters.
+
+    A longer one ends at its last full sentence within the limit when that
+    keeps at least half of it, and otherwise at a word, marked with "…".
+    """
+    text = " ".join(re.sub(r"\*\*|__|`", "", MARKDOWN_LINK.sub(r"\1", text)).split())
+    if len(text) <= IDLE_CLOSING:
+        return text
+    head = text[:IDLE_CLOSING]
+    ends = [match.end() for match in re.finditer(r"[.!?](?=\s)", head)]
+    if ends and ends[-1] >= IDLE_CLOSING // 2:
+        return head[: ends[-1]]
+    space = head.rfind(" ")
+    return (head[:space] if space > 0 else head).rstrip(" ,;:") + "…"
+
+
 def decide_row(records, running, set_aside, activity, now):
     """A session's board row, by the rules in order: set aside, question, prompt, mid-turn, idle.
 
@@ -465,7 +485,7 @@ def decide_row(records, running, set_aside, activity, now):
     if recap:
         return row("idle", recap, detail=said)
     if closing:
-        return row("idle", closing[:IDLE_CLOSING], detail=said)
+        return row("idle", short_closing(closing), detail=said)
     return row("idle", "No recap or closing message recorded yet.", detail=said)
 
 

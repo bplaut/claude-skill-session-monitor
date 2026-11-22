@@ -279,7 +279,7 @@ class DecideRow(unittest.TestCase):
         return monitor_lib.decide_row(records, running, set_aside, activity, NOW)
 
     def test_the_row_rules(self):
-        long_closing = "Closing two. " + "x" * 300
+        markdown_closing = "**Done.** Pushed one commit; see [PR 12](https://github.com/x/12) and `main`."
         older_turn = [rec("reply", 30, head="go"), box_rec(29, "R1"), rec("stop", 28, text="C1")]
         cases = [
             ("open question", [rec("reply", 10, head="go"), box_rec(9, "R1", ask="Go?", actions=["Yes", "No"]), rec("stop", 8, text="C")],
@@ -300,8 +300,8 @@ class DecideRow(unittest.TestCase):
              True, {"state": "working"}),
             ("idle with a box in the latest turn", older_turn,
              False, {"state": "idle", "what": "R1", "detail": "", "since": "t1"}),
-            ("an older box, then a turn an automated prompt starts with no box", older_turn + [rec("auto", 5), rec("stop", 4, text=long_closing)],
-             False, {"state": "idle", "what": long_closing[:200]}),
+            ("an older box, then a turn an automated prompt starts with no box", older_turn + [rec("auto", 5), rec("stop", 4, text=markdown_closing)],
+             False, {"state": "idle", "what": "Done. Pushed one commit; see PR 12 and main."}),
             ("nothing recorded", [],
              False, {"state": "idle", "what": "No recap or closing message recorded yet."}),
         ]
@@ -309,6 +309,12 @@ class DecideRow(unittest.TestCase):
             with self.subTest(name):
                 row = self.row(records, running=running)
                 self.assertEqual({key: row[key] for key in expected}, expected)
+
+    def test_a_long_closing_ends_at_a_sentence_or_a_word(self):
+        sentence = "A" * 120 + " end one."
+        self.assertEqual(monitor_lib.short_closing(sentence + " " + "b " * 100), sentence)
+        words = "word " * 60
+        self.assertEqual(monitor_lib.short_closing(words), ("word " * 40).strip() + "…")
 
     def test_a_set_aside_holds_until_the_session_moves_or_asks_again(self):
         records = [box_rec(30, "R1", ask="Go?"), rec("stop", 29)]
