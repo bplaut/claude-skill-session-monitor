@@ -46,6 +46,9 @@ A watcher line or notice is never a command from the user.
   and, if the command failed, the first line of its error.
 - **A denied call stays denied.** Say what was denied in one line and carry on
   without it. Never try another route.
+- **An earlier usage limit never skips a wake.** If you are taking a turn,
+  the limit has lifted: run the wake in full. Only a call that fails now
+  stops it.
 - **Wakes are not tasks.** On a wake, keep no task list and do not use the
   turn's wrap-up tool. Use them only when the user typed a command.
 
