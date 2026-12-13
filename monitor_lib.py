@@ -23,7 +23,11 @@ BOX_TOOL = "mcp__ccd_turn__wrap_up"
 
 # A background task finishing reaches the session as a prompt too. These are
 # the openings of such prompts; a prompt that starts with one is not the user.
-AUTOMATED_PROMPT_PREFIXES = ("<task-notification", "[SYSTEM NOTIFICATION", "<system-reminder", "<agent-message")
+AUTOMATED_PROMPT_PREFIXES = ("<task-notification", "[SYSTEM NOTIFICATION", "<agent-message", "<cross-session-message")
+
+# The app puts notes in front of prompts, the user's included, so the text
+# after these blocks is what decides who wrote a prompt.
+LEADING_REMINDERS = re.compile(r"^(?:\s*<system-reminder>.*?</system-reminder>)+\s*", re.DOTALL)
 
 # One record is written with a single write call; this keeps it small enough
 # that appends from several processes cannot interleave.
@@ -92,9 +96,14 @@ def request_text(tool_name, tool_input):
     return ""
 
 
+def prompt_text(prompt):
+    """A prompt without the app's leading reminder blocks, and without leading space."""
+    return LEADING_REMINDERS.sub("", str(prompt or "")).lstrip()
+
+
 def is_automated_prompt(prompt):
-    """True for a prompt the user did not type; an empty one counts as automated."""
-    text = str(prompt or "").lstrip()
+    """True for a prompt the user did not type; one with nothing but reminders counts as automated."""
+    text = prompt_text(prompt)
     return not text or text.startswith(AUTOMATED_PROMPT_PREFIXES)
 
 
@@ -188,7 +197,7 @@ def record_for(event, recent):
         prompt = event.get("prompt")
         if is_automated_prompt(prompt):
             return {"kind": "auto"}
-        return {"kind": "reply", "head": " ".join(str(prompt).split())[:REPLY_HEAD]}
+        return {"kind": "reply", "head": " ".join(prompt_text(prompt).split())[:REPLY_HEAD]}
     return None
 
 

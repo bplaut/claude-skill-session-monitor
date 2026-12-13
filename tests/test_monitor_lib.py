@@ -142,11 +142,20 @@ class RecordFor(unittest.TestCase):
             "[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated",
             "  <task-notification>",
             '<agent-message from="a48f0075dce49089d"> [Subagent hand-back] The text below',
+            '<cross-session-message from="local_3171f249">\nThe run finished',
+            "<system-reminder>\nLinked sessions now: x (idle).\n</system-reminder>\n\n",
+            "<system-reminder>\nLinked sessions now.\n</system-reminder>\n<task-notification>\n<task-id>b0</task-id>",
             "",
             None,
         ):
             event = {"hook_event_name": "UserPromptSubmit", "prompt": prompt}
             self.assertEqual(monitor_lib.record_for(event, []), {"kind": "auto"}, prompt)
+
+    def test_a_reply_after_an_app_reminder_is_a_reply_without_the_reminder(self):
+        # The app puts notes such as "Linked sessions now" in front of what the user typed.
+        prompt = "<system-reminder>\nLinked sessions now: x (idle).\n</system-reminder>\n\n" * 2 + "1. Yes\n2. No"
+        event = {"hook_event_name": "UserPromptSubmit", "prompt": prompt}
+        self.assertEqual(monitor_lib.record_for(event, []), {"kind": "reply", "head": "1. Yes 2. No"})
 
     def test_a_stop_keeps_the_closing_message_on_one_line(self):
         event = {"hook_event_name": "Stop", "last_assistant_message": "Done.\n\nRun   this:\n`make`"}
