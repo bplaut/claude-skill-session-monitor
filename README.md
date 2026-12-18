@@ -135,7 +135,9 @@ page viewer.
   with the question within about 20 seconds.
 - `ls "$HOME/<project>/.session-monitor/hooks"` shows one file per session that
   has ended a turn since step 5.
-- The monitor's sidebar title reads like `1 on you · 12:40 · Monitor`.
+- The monitor's sidebar title reads like `0 blocked · 1 on you · 12:40 · Monitor`.
+  Blocked counts the on-you sessions that cannot go on without you: one at
+  a permission prompt, or one that ended its turn saying it is blocked.
 
 If the board shows "Stale", the monitor has stopped checking: type `/monitor`
 in it.

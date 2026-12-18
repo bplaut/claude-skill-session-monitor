@@ -292,11 +292,11 @@ class DecideRow(unittest.TestCase):
         older_turn = [rec("reply", 30, head="go"), box_rec(29, "R1"), rec("stop", 28, text="C1")]
         cases = [
             ("open question", [rec("reply", 10, head="go"), box_rec(9, "R1", ask="Go?", actions=["Yes", "No"]), rec("stop", 8, text="C")],
-             False, {"state": "you", "what": '"Go?"', "then": "Yes · No", "detail": "R1", "since": at(9)}),
+             False, {"state": "you", "what": '"Go?"', "then": "Yes · No", "detail": "R1", "since": at(9), "blocked": False}),
             ("blocked box with no ask", [box_rec(9, "R1", blocked=True), rec("stop", 8)],
-             False, {"state": "you", "what": "Waiting on you."}),
+             False, {"state": "you", "what": "Waiting on you.", "blocked": True}),
             ("open prompt", older_turn + [rec("reply", 5, head="ls please"), rec("waiting", 4, tool_name="Bash", text="ls")],
-             False, {"state": "you", "what": "approve Bash: ls", "detail": "R1", "since": at(4)}),
+             False, {"state": "you", "what": "approve Bash: ls", "detail": "R1", "since": at(4), "blocked": True}),
             ("open question dialog", [rec("reply", 5, head="hi"), rec("waiting", 4, tool_name="AskUserQuestion", text="Which one?")],
              False, {"state": "you", "what": "Which one?"}),
             ("mid-turn after the user's message", older_turn + [rec("reply", 1, head="do it")],
@@ -393,7 +393,7 @@ class Wake(unittest.TestCase):
 
         board_path = self.path("out", "board.json")
         self.assertIn("file_path: " + board_path, output)
-        self.assertIn("title: 1 on you · ", output)
+        self.assertIn("title: 0 blocked · 1 on you · ", output)
         self.assertIn("chat:", output)
         board = self.read_json(os.path.join("out", "board.json"))
         rows = {row["sessionId"]: row for row in board["rows"]}
@@ -419,6 +419,16 @@ class Wake(unittest.TestCase):
 
         # A session that leaves is a change.
         self.assertIn("chat:", self.wake("local_a=t1=0=Fix Gemini's retry = stall\n"))
+
+    def test_blocked_rows_are_counted_and_listed_first(self):
+        self.hook("local_a", box_rec(5, "Ran it.", ask="Push?"), rec("stop", 4))
+        self.hook("local_b", box_rec(9, "Stuck.", ask="Which cue?", blocked=True), rec("stop", 8))
+        output = self.wake(self.STDIN, show=True)
+        self.assertIn("title: 1 blocked · 2 on you · ", output)
+        chat = output.split("chat:\n")[1]
+        self.assertTrue(chat.startswith("**1 blocked · 2 on you**"), chat)
+        # The blocked session comes first, though the other one asked later.
+        self.assertLess(chat.index("Which cue?"), chat.index("Push?"))
 
     def test_empty_stdin_keeps_the_rows_and_writes_only_the_board(self):
         self.wake(self.STDIN)

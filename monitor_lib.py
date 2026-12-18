@@ -468,29 +468,31 @@ def decide_row(records, running, set_aside, activity, now):
     `records` are the session's hook records, `running` its `isRunning`,
     `set_aside` a set-aside that still holds or None, `activity` its
     `lastActivityAt` and `now` the time the turn's age is measured from. Returns `state`, `what`,
-    `then`, `detail` and `since`.
+    `then`, `detail`, `since` and `blocked`: whether the session cannot go on
+    without the user, at a permission prompt or a box it recorded as blocked.
     """
     items = open_items(records)
     if items["turn"]:
         items["turn"]["age_seconds"] = seconds_since(items["turn"]["since"], now)
     latest_recap = items["recap"]["text"] if items["recap"] else ""
 
-    def row(state, what, then="", detail="", since=activity):
-        return {"state": state, "what": what, "then": then, "detail": detail, "since": since}
+    def row(state, what, then="", detail="", since=activity, blocked=False):
+        return {"state": state, "what": what, "then": then, "detail": detail, "since": since, "blocked": blocked}
 
     if set_aside:
         return row("idle", "Dismissed by you at %s." % local_hhmm(set_aside["at"]), detail=latest_recap)
     question = items["question"]
     if question:
         what = '"%s"' % question["ask"] if question.get("ask") else "Waiting on you."
-        return row("you", what, " · ".join(question.get("actions") or []), question.get("recap") or "", question.get("ts"))
+        then = " · ".join(question.get("actions") or [])
+        return row("you", what, then, question.get("recap") or "", question.get("ts"), blocked=bool(question.get("blocked")))
     prompt = items["prompt"]
     if prompt:
         if prompt.get("tool_name") == "AskUserQuestion":
             what = prompt.get("text") or ""
         else:
             what = "approve %s: %s" % (prompt.get("tool_name"), prompt.get("text") or "")
-        return row("you", what, detail=latest_recap, since=prompt.get("ts"))
+        return row("you", what, detail=latest_recap, since=prompt.get("ts"), blocked=True)
     # A turn the user started that has not ended, still running or interrupted:
     # the row shows what they asked, so an older recap is not read as the latest word.
     head = items["turn"] and items["turn"].get("head")
@@ -568,9 +570,15 @@ def board_document(rows, stamps, note=None, stopped=None, seen=()):
     }
 
 
+def on_you_counts(rows):
+    """How many rows are blocked, and how many are on the user; a blocked row is one of those on the user."""
+    on_you = [row for row in rows.values() if row["state"] == "you"]
+    return sum(1 for row in on_you if row["blocked"]), len(on_you)
+
+
 def monitor_title(rows, stamps):
-    on_you = sum(1 for row in rows.values() if row["state"] == "you")
-    return "%d on you · %s · Monitor" % (on_you, local_hhmm(stamps["next_by"]))
+    blocked, on_you = on_you_counts(rows)
+    return "%d blocked · %d on you · %s · Monitor" % (blocked, on_you, local_hhmm(stamps["next_by"]))
 
 
 def cell(text):
@@ -579,9 +587,9 @@ def cell(text):
 
 
 def chat_table(rows, stamps):
-    """The board as a chat message: a count line, then one row per session, on-you rows first."""
-    on_you = sum(1 for row in rows.values() if row["state"] == "you")
-    head = ("**%d on you**" % on_you) if on_you else "Nothing on you"
+    """The board as a chat message: a count line, then one row per session, blocked rows first, then the other on-you rows."""
+    blocked, on_you = on_you_counts(rows)
+    head = ("**%d blocked · %d on you**" % (blocked, on_you)) if on_you else "Nothing on you"
     lines = [head + " · checked " + stamps["checked_at"], "", "| | Session | What it needs | Where it stands |", "|---|---|---|---|"]
     order = {"you": 0, "working": 1, "idle": 2}
 
@@ -591,7 +599,7 @@ def chat_table(rows, stamps):
         except (TypeError, ValueError):
             return 0
 
-    ordered = sorted(rows.items(), key=lambda item: (order[item[1]["state"]], -when(item)))
+    ordered = sorted(rows.items(), key=lambda item: (order[item[1]["state"]], not item[1]["blocked"], -when(item)))
     for session, row in ordered:
         link = "[%s](#%s)" % (cell(row["title"]) or session, session)
         if row["state"] == "you":
