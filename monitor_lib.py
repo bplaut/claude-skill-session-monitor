@@ -209,8 +209,17 @@ def record_for(event, recent):
         # recognized in the file and its opening added to the list above.
         prompt = event.get("prompt")
         if is_automated_prompt(prompt):
-            return {"kind": "auto"}
-        return {"kind": "reply", "head": " ".join(prompt_text(prompt).split())[:REPLY_HEAD]}
+            record = {"kind": "auto"}
+        else:
+            record = {"kind": "reply", "head": " ".join(prompt_text(prompt).split())[:REPLY_HEAD]}
+        # The board page has no session list to take a title from: it reads
+        # the title file beside the transcript, or failing that this title.
+        if isinstance(event.get("transcript_path"), str):
+            record["transcript_path"] = event["transcript_path"]
+        title = event.get("session_title")
+        if isinstance(title, str) and title:
+            record["title"] = title
+        return record
     return None
 
 
@@ -231,9 +240,10 @@ def encode_record(record):
 
     Text is cut to fit, least important first: the recap, then the button
     labels, then the question. A closing message loses its start, since its
-    end says what is left to the user. JSON escapes some characters to many
-    bytes, so each cut is checked against the encoded length rather than
-    computed.
+    end says what is left to the user. A prompt record loses its title, which
+    the board page reads from the app's title file first. JSON escapes some
+    characters to many bytes, so each cut is checked against the encoded
+    length rather than computed.
     """
     record = dict(record)
 
@@ -252,6 +262,9 @@ def encode_record(record):
         line = encoded()
     while len(line) > RECORD_LIMIT and record.get("text"):
         record["text"] = record["text"][len(record["text"]) // 2 :]
+        line = encoded()
+    if len(line) > RECORD_LIMIT and record.get("title"):
+        del record["title"]
         line = encoded()
     return line
 
@@ -599,6 +612,14 @@ def monitor_title(rows, stamps):
     return "%d blocked · %d on you · %s · Monitor" % (blocked, on_you, local_hhmm(stamps["next_by"]))
 
 
+def since_time(row):
+    """When a row's `since` was, as a Unix time; 0 if it is not a time."""
+    try:
+        return datetime.datetime.fromisoformat(row["since"].replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return 0
+
+
 def cell(text):
     """Text that stays inside one markdown table cell."""
     return " ".join(str(text or "").split()).replace("|", "\\|")
@@ -610,14 +631,7 @@ def chat_table(rows, stamps):
     head = ("**%d blocked · %d on you**" % (blocked, on_you)) if on_you else "Nothing on you"
     lines = [head + " · checked " + stamps["checked_at"], "", "| | Session | What it needs | Where it stands |", "|---|---|---|---|"]
     order = {"you": 0, "working": 1, "idle": 2}
-
-    def when(item):
-        try:
-            return datetime.datetime.fromisoformat(item[1]["since"].replace("Z", "+00:00")).timestamp()
-        except (TypeError, ValueError):
-            return 0
-
-    ordered = sorted(rows.items(), key=lambda item: (order[item[1]["state"]], not is_blocked(item[1]), -when(item)))
+    ordered = sorted(rows.items(), key=lambda item: (order[item[1]["state"]], not is_blocked(item[1]), -since_time(item[1])))
     for session, row in ordered:
         link = "[%s](#%s)" % (cell(row["title"]) or session, session)
         if row["state"] == "you":
@@ -711,6 +725,90 @@ def wake(state, text, show=False, me=None, now=None):
     if changed or show:
         lines += ["chat:", chat_table(rows, stamps)]
     return "\n".join(lines)
+
+
+# The board page shows a session only if its latest record is this recent. It
+# has no list of the app's Active group to go by.
+PAGE_WINDOW = datetime.timedelta(hours=72)
+
+
+def session_title(records, session):
+    """A session's title for the board page, which has no session list to read it from.
+
+    The app keeps the sidebar title in `custom-title.json`, in the folder
+    named after the transcript. Without a readable one, the title is the
+    latest a prompt record kept, and without that the session id.
+    """
+    transcript = next((r["transcript_path"] for r in reversed(records) if isinstance(r.get("transcript_path"), str)), None)
+    if transcript:
+        try:
+            with open(os.path.join(os.path.splitext(transcript)[0], "custom-title.json")) as f:
+                title = json.load(f).get("customTitle")
+        except (OSError, ValueError, AttributeError):
+            title = None
+        if isinstance(title, str) and title:
+            return title
+    return next((r["title"] for r in reversed(records) if isinstance(r.get("title"), str) and r["title"]), session)
+
+
+def page_dismissal_holds(at, records):
+    """Whether a dismissal the page made at `at` still holds: the session has recorded nothing since.
+
+    Times are whole seconds, so a record in the dismissal's own second ends
+    it: showing a dismissed row again is better than hiding a new question.
+    """
+    for record in records:
+        try:
+            if datetime.datetime.fromisoformat(record.get("ts")) >= datetime.datetime.fromisoformat(at):
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def page_dismiss(state, session, now=None):
+    """Record that the user dismissed a session's row on the board page."""
+    now = now or datetime.datetime.now().astimezone()
+    directory = os.path.join(state, "page", "dismissals")
+    os.makedirs(directory, exist_ok=True)
+    write_json(os.path.join(directory, session + ".json"), {"at": now.isoformat(timespec="seconds")})
+
+
+def page_board(state, now=None):
+    """The document the board page shows when no model runs it: the rows on the user, from the hook records alone.
+
+    Each row is `decide_row`'s, so it says what the monitor's row says. The
+    page cannot know which sessions are in the Active group or running, so it
+    shows only rows on the user, from sessions with a record inside
+    PAGE_WINDOW, and counts the rest in `older`. It leaves out every session
+    that has run the monitor and each row dismissed on the page. Blocked rows
+    come first, then the newest. It writes nothing.
+    """
+    now = now or datetime.datetime.now().astimezone()
+    stored = read_json(os.path.join(state, "monitor.json"), {})
+    monitors = set(stored.get("owners", [])) | {stored.get("owner")}
+    dismissals = dict(session_files(os.path.join(state, "page", "dismissals"), ".json"))
+    rows, older = [], 0
+    for session, path in hook_files(state):
+        if session in monitors:
+            continue
+        with open(path, "rb") as f:
+            records, _ = read_records(f.read())
+        if not records:
+            continue
+        latest = records[-1].get("ts")
+        row = decide_row(records, False, None, latest, now)
+        if row["state"] != "you":
+            continue
+        if session in dismissals and page_dismissal_holds(read_json(dismissals[session], {}).get("at"), records):
+            continue
+        age = seconds_since(latest, now)
+        if age is not None and age > PAGE_WINDOW.total_seconds():
+            older += 1
+            continue
+        rows.append(dict(row, sessionId=session, title=session_title(records, session)))
+    rows.sort(key=lambda row: (not row["blocked"], -since_time(row)))
+    return {"renderedAt": now.strftime("%H:%M:%S"), "rows": rows, "older": older}
 
 
 # With no watched hook file grown, the monitor wakes at a watcher expiry only

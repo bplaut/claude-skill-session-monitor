@@ -76,6 +76,8 @@ a:focus-visible, .dismiss:focus-visible { outline: 2px solid var(--link); outlin
   var RANK = { you: 0, working: 1, idle: 2 };
   var LABEL = { you: 'on you', working: 'working', idle: 'idle' };
   var SESSION = /^local_[A-Za-z0-9-]+$/;
+  // Served by serve.py on this machine, the page asks that server for its rows and has no monitor session behind it.
+  var LOCAL = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
   var cards = [], meta = null, dismissals = {}, deleting = {}, confirmed = false, storeNote = '', actionNote = '', db = null;
 
   function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
@@ -99,11 +101,25 @@ a:focus-visible, .dismiss:focus-visible { outline: 2px solid var(--link); outlin
   function nowIso() { return new Date().toISOString().slice(0, 19) + '+00:00'; }
   function dismiss(c, button) {
     button.disabled = true;
-    db.doc('dismissals/' + c.sessionId).set({ at: nowIso(), lastActivityAt: c.lastActivityAt }).then(function () {
-      actionNote = '';
-    }, function (e) {
+    var sent = LOCAL
+      ? fetch('dismiss/' + c.sessionId, { method: 'POST' }).then(function (r) { if (!r.ok) throw { code: r.status }; actionNote = ''; return poll(); })
+      : db.doc('dismissals/' + c.sessionId).set({ at: nowIso(), lastActivityAt: c.lastActivityAt }).then(function () { actionNote = ''; });
+    sent.then(null, function (e) {
       button.disabled = false;
-      actionNote = 'Could not dismiss ' + String(c.title || c.sessionId) + ' (' + String(e && e.code) + '). Try again.';
+      actionNote = 'Could not dismiss ' + String(c.title || c.sessionId) + ' (' + String((e && e.code) || 'no answer') + '). Try again.';
+      render();
+    });
+  }
+  function poll() {
+    return fetch('board.json', { cache: 'no-store' }).then(function (r) {
+      if (!r.ok) throw { code: r.status };
+      return r.json();
+    }).then(function (doc) {
+      meta = doc; storeNote = ''; actionNote = '';
+      cards = (doc.rows || []).map(function (r) { return Object.assign({ id: r.sessionId }, r); });
+      render();
+    }, function () {
+      storeNote = 'Cannot reach the board server; these rows may be out of date. Start serve.py again.';
       render();
     });
   }
@@ -125,18 +141,22 @@ a:focus-visible, .dismiss:focus-visible { outline: 2px solid var(--link); outlin
     if (cards.length) {
       h.appendChild(el('span', you ? 'n' : '', you ? you + ' on you' : 'Nothing on you'));
     } else { h.textContent = 'Session board'; }
-    $('checked').textContent = meta && meta.checkedAt ? 'checked ' + String(meta.checkedAt) : 'not written yet';
+    if (LOCAL) {
+      $('checked').textContent = meta ? 'rendered ' + String(meta.renderedAt) : 'not read yet';
+      $('foot').textContent = (meta && meta.older ? meta.older + ' older than 72 hours not shown. ' : '') + 'A session link opens the Claude app.';
+    } else $('checked').textContent = meta && meta.checkedAt ? 'checked ' + String(meta.checkedAt) : 'not written yet';
 
     // The page judges staleness by its own clock, so it shows even when the monitor is gone.
     // A next-check time that is missing or unreadable counts as stale: the page must fail toward red.
-    var stopped = meta && meta.stopped;
+    // Served locally there is no monitor to stop or run late: the rows are stale only while the server cannot be reached.
+    var stopped = !LOCAL && meta && meta.stopped;
     var nextMs = meta ? Date.parse(meta.nextBy) : NaN;
-    var unreadable = cards.length > 0 && !(nextMs > 0);
-    var late = !stopped && (unreadable || Date.now() > nextMs + 120000);
+    var unreadable = !LOCAL && cards.length > 0 && !(nextMs > 0);
+    var late = LOCAL ? !!storeNote : !stopped && (unreadable || Date.now() > nextMs + 120000);
     var banner = $('banner'), text = '';
     if (stopped) text = 'Stopped at ' + String(meta.stopped) + '. Type /monitor in the monitor session to start it.';
     else if (unreadable) text = 'Stale: the board has no readable next-check time. Type /monitor in the monitor session.';
-    else if (late) text = 'Stale: last checked ' + String(meta.checkedAt) + '. Type /monitor in the monitor session.';
+    else if (late && !LOCAL) text = 'Stale: last checked ' + String(meta.checkedAt) + '. Type /monitor in the monitor session.';
     else if (storeNote) text = storeNote;
     else if (actionNote) text = actionNote;
     else if (meta && meta.note) text = String(meta.note);
@@ -146,17 +166,21 @@ a:focus-visible, .dismiss:focus-visible { outline: 2px solid var(--link); outlin
     var rows = $('rows'); rows.className = 'rows' + (late || stopped ? ' dim' : '');
     rows.textContent = '';
     if (!cards.length) {
-      rows.appendChild(el('div', 'empty', meta ? 'No sessions in your Active group.' : 'No rows yet. Type /monitor in the monitor session; sessions in your Active group appear here.'));
+      var none = LOCAL ? (meta ? 'Nothing is waiting on you.' : 'Reading the board…')
+        : meta ? 'No sessions in your Active group.' : 'No rows yet. Type /monitor in the monitor session; sessions in your Active group appear here.';
+      rows.appendChild(el('div', 'empty', none));
       return;
     }
     function when(c) { var t = Date.parse(c.since); return t > 0 ? t : 0; }
+    // A blocked row is on you and its session cannot go on without you.
+    function blocked(c) { return stateOf(c) === 'you' && !!c.blocked; }
     cards.slice().sort(function (a, b) {
-      return (RANK[stateOf(a)] - RANK[stateOf(b)]) || (when(b) - when(a));
+      return (RANK[stateOf(a)] - RANK[stateOf(b)]) || (blocked(b) - blocked(a)) || (when(b) - when(a));
     }).forEach(function (c) {
       var state = stateOf(c), quiet = state === 'working' || state === 'idle';
       var row = el('div', 'row' + (quiet ? ' quiet' : ''));
       var main = el('div', 'main');
-      main.appendChild(el('span', 'chip ' + state, LABEL[state]));
+      main.appendChild(el('span', 'chip ' + state, blocked(c) ? 'blocked' : LABEL[state]));
       var id = String(c.sessionId || ''), title;
       if (SESSION.test(id)) {
         title = el('a', 'title', String(c.title || id));
@@ -170,10 +194,10 @@ a:focus-visible, .dismiss:focus-visible { outline: 2px solid var(--link); outlin
       } else {
         if (c.what) main.appendChild(el('span', 'what', String(c.what)));
         if (c.then) main.appendChild(el('span', 'then', String(c.then)));
-        if (state === 'you' && SESSION.test(id) && c.lastActivityAt && db) {
+        if (state === 'you' && SESSION.test(id) && (LOCAL || (c.lastActivityAt && db))) {
           var button = el('button', 'dismiss', 'Dismiss');
           button.type = 'button'; button.id = 'dismiss-' + id;
-          button.title = 'Move this row to idle until the session does something new';
+          button.title = LOCAL ? 'Hide this row until the session does something new' : 'Move this row to idle until the session does something new';
           button.addEventListener('click', function () { dismiss(c, button); });
           main.appendChild(button);
         }
@@ -184,6 +208,7 @@ a:focus-visible, .dismiss:focus-visible { outline: 2px solid var(--link); outlin
     });
   }
 
+  if (LOCAL) { render(); poll(); setInterval(poll, 5000); return; }
   db = window.claude && window.claude.use ? await window.claude.use('db') : null;
   if (!db) { storeNote = 'This view cannot reach the board\'s data. Open the page on claude.ai in a browser.'; render(); return; }
   var slow = setTimeout(function () { if (!confirmed) { storeNote = 'No answer from the board\'s data after 10 seconds; this may be out of date.'; render(); } }, 10000);

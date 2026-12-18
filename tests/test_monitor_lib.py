@@ -186,6 +186,20 @@ class RecordFor(unittest.TestCase):
         self.assertIsNone(monitor_lib.record_for({}, []))
 
 
+    def test_a_prompt_keeps_the_transcript_path_and_the_title(self):
+        event = {"hook_event_name": "UserPromptSubmit", "prompt": "go", "transcript_path": "/p/abc.jsonl", "session_title": "Fix it"}
+        self.assertEqual(
+            monitor_lib.record_for(event, []),
+            {"kind": "reply", "head": "go", "transcript_path": "/p/abc.jsonl", "title": "Fix it"},
+        )
+        automated = dict(event, prompt="<task-notification>done</task-notification>")
+        self.assertEqual(monitor_lib.record_for(automated, []), {"kind": "auto", "transcript_path": "/p/abc.jsonl", "title": "Fix it"})
+
+    def test_a_prompt_without_a_title_records_none(self):
+        event = {"hook_event_name": "UserPromptSubmit", "prompt": "go", "transcript_path": "/p/abc.jsonl", "session_title": ""}
+        self.assertEqual(monitor_lib.record_for(event, []), {"kind": "reply", "head": "go", "transcript_path": "/p/abc.jsonl"})
+
+
 class EncodeRecord(unittest.TestCase):
     def test_a_long_recap_is_cut(self):
         line = monitor_lib.encode_record({"kind": "box", "ask": "Go?", "actions": ["Yes"], "recap": "x" * 20000})
@@ -197,6 +211,14 @@ class EncodeRecord(unittest.TestCase):
         line = monitor_lib.encode_record(record)
         self.assertLessEqual(len(line), monitor_lib.RECORD_LIMIT)
         self.assertEqual(json.loads(line)["kind"], "box")
+
+    def test_a_prompt_record_too_long_with_its_title_drops_the_title(self):
+        event = {"hook_event_name": "UserPromptSubmit", "prompt": "\U0001f600" * 300, "transcript_path": "/p/abc.jsonl", "session_title": "\U0001f600" * 300}
+        line = monitor_lib.encode_record(monitor_lib.record_for(event, []))
+        self.assertLessEqual(len(line), monitor_lib.RECORD_LIMIT)
+        record = json.loads(line)
+        self.assertEqual((record["head"], record["transcript_path"]), ("\U0001f600" * 200, "/p/abc.jsonl"))
+        self.assertNotIn("title", record)
 
     def test_a_long_closing_text_is_cut_from_its_start(self):
         text = "\U0001f600" * 1000 + "the end"
@@ -338,7 +360,9 @@ class DecideRow(unittest.TestCase):
         self.assertFalse(monitor_lib.set_aside_holds(aside, "t1", monitor_lib.open_items(later_question)))
 
 
-class Wake(unittest.TestCase):
+class StateCase(unittest.TestCase):
+    """A test with a state folder of its own, owned by ME."""
+
     ME = "local_me"
 
     def setUp(self):
@@ -370,12 +394,6 @@ class Wake(unittest.TestCase):
             for record in records:
                 f.write(json.dumps(record) + "\n")
 
-    def dismiss(self, session, when, activity):
-        self.write_json(os.path.join("inbox", "dismissals", session + ".json"), {"at": when, "lastActivityAt": activity})
-
-    def wake(self, text, show=False, me=ME):
-        return monitor_lib.wake(self.state, text, show=show, me=me, now=NOW)
-
     def snapshot(self):
         files = {}
         for root, _, names in os.walk(self.state):
@@ -383,6 +401,14 @@ class Wake(unittest.TestCase):
                 with open(os.path.join(root, name), "rb") as f:
                     files[os.path.relpath(os.path.join(root, name), self.state)] = f.read()
         return files
+
+
+class Wake(StateCase):
+    def dismiss(self, session, when, activity):
+        self.write_json(os.path.join("inbox", "dismissals", session + ".json"), {"at": when, "lastActivityAt": activity})
+
+    def wake(self, text, show=False, me=StateCase.ME):
+        return monitor_lib.wake(self.state, text, show=show, me=me, now=NOW)
 
     STDIN = "local_a=t1=0=Fix Gemini's retry = stall\nlocal_b=t2=0=Other\n"
 
@@ -638,6 +664,98 @@ class Measure(unittest.TestCase):
         )
         self.assertEqual(result["prompts"], [("Bash", 7.0), ("Write", 1.0)])
         self.assertIn("n=2 median=3.0 p75=3.5 p90=3.8", text)
+
+
+class SessionTitle(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.transcript = os.path.join(self.tmp.name, "abc.jsonl")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def title_file(self, text):
+        os.makedirs(os.path.join(self.tmp.name, "abc"), exist_ok=True)
+        with open(os.path.join(self.tmp.name, "abc", "custom-title.json"), "w") as f:
+            f.write(text)
+
+    def records(self):
+        return [rec("reply", 9, head="go", transcript_path=self.transcript, title="Recorded"), rec("stop", 8)]
+
+    def test_the_title_file_wins(self):
+        self.title_file(json.dumps({"customTitle": "From the sidebar"}))
+        self.assertEqual(monitor_lib.session_title(self.records(), "local_a"), "From the sidebar")
+
+    def test_a_missing_or_malformed_title_file_falls_back_to_the_recorded_title(self):
+        self.assertEqual(monitor_lib.session_title(self.records(), "local_a"), "Recorded")
+        for text in ("not json", "[]", json.dumps({"customTitle": ""})):
+            with self.subTest(text=text):
+                self.title_file(text)
+                self.assertEqual(monitor_lib.session_title(self.records(), "local_a"), "Recorded")
+
+    def test_no_title_anywhere_gives_the_session_id(self):
+        self.assertEqual(monitor_lib.session_title([rec("reply", 9, head="go"), rec("stop", 8)], "local_a"), "local_a")
+
+
+class PageBoard(StateCase):
+    def board(self):
+        return monitor_lib.page_board(self.state, now=NOW)
+
+    def ids(self):
+        return [row["sessionId"] for row in self.board()["rows"]]
+
+    def test_only_rows_on_the_user_blocked_first(self):
+        self.hook("local_ask", box_rec(30, "Asked.", ask="Push?", actions=["Yes"]), rec("stop", 29))
+        self.hook("local_newer", box_rec(10, "Asked later.", ask="Merge?"), rec("stop", 9))
+        self.hook("local_prompt", rec("request", 50, tool_name="Bash", text="ls"), rec("waiting", 50, tool_name="Bash", text="ls"))
+        self.hook("local_idle", box_rec(5, "All done."), rec("stop", 4))
+        self.hook("local_working", rec("reply", 1, head="go"))
+        board = self.board()
+        self.assertEqual([row["sessionId"] for row in board["rows"]], ["local_prompt", "local_newer", "local_ask"])
+        self.assertEqual(board["renderedAt"], "12:00:00")
+        self.assertEqual(board["older"], 0)
+        self.assertEqual(board["rows"][0]["title"], "local_prompt")
+        self.assertTrue(board["rows"][0]["blocked"])
+
+    def test_a_session_that_owned_the_monitor_is_left_out(self):
+        self.store(owners=["local_old", self.ME])
+        for session in (self.ME, "local_old", "local_a"):
+            self.hook(session, box_rec(5, "Asked.", ask="Go?"), rec("stop", 4))
+        self.assertEqual(self.ids(), ["local_a"])
+
+    def test_a_session_past_the_window_is_counted_not_shown(self):
+        hours = 60
+        self.hook("local_recent", box_rec(71 * hours, "Asked.", ask="Go?"), rec("stop", 71 * hours))
+        self.hook("local_old", box_rec(73 * hours, "Asked.", ask="Go?"), rec("stop", 73 * hours))
+        self.hook("local_old_idle", box_rec(73 * hours, "Done."), rec("stop", 73 * hours))
+        board = self.board()
+        self.assertEqual([row["sessionId"] for row in board["rows"]], ["local_recent"])
+        self.assertEqual(board["older"], 1)
+
+    def test_a_row_says_what_the_monitors_row_says(self):
+        self.hook("local_a", box_rec(5, "Ran it.", ask="Push?", actions=["Yes", "No"]), rec("stop", 4, text="Done."))
+        self.hook("local_b", box_rec(9, "B's recap."), rec("request", 3, tool_name="Bash", text="ls"), rec("waiting", 3, tool_name="Bash", text="ls"))
+        page = {row["sessionId"]: row for row in self.board()["rows"]}
+        monitor_lib.wake(self.state, "local_a=t1=0=A\nlocal_b=t2=1=B\n", me=self.ME, now=NOW)
+        stored = self.read_json("monitor.json")["rows"]
+        for session in ("local_a", "local_b"):
+            for key in ("state", "what", "then", "detail", "since", "blocked"):
+                self.assertEqual(page[session][key], stored[session][key], (session, key))
+
+    def test_a_dismissal_holds_until_the_sessions_next_record(self):
+        self.hook("local_a", box_rec(5, "Asked.", ask="Go?"), rec("stop", 4))
+        monitor_lib.page_dismiss(self.state, "local_a", now=NOW)
+        self.assertEqual(self.read_json(os.path.join("page", "dismissals", "local_a.json")), {"at": NOW.isoformat(timespec="seconds")})
+        self.assertEqual(self.ids(), [])
+        # A record in the dismissal's own second ends it: times have whole seconds.
+        self.hook("local_a", box_rec(0, "More.", ask="And now?"))
+        self.assertEqual(self.ids(), ["local_a"])
+
+    def test_rendering_writes_nothing(self):
+        self.hook("local_a", box_rec(5, "Asked.", ask="Go?"), rec("stop", 4))
+        before = self.snapshot()
+        self.board()
+        self.assertEqual(self.snapshot(), before)
 
 
 if __name__ == "__main__":

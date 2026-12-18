@@ -30,6 +30,10 @@ are waiting on you and what each needs, and which are working or idle.
 
 `monitor_lib.py` holds the code the hook, the watcher and the commands share.
 
+**`serve.py`** is a second way to see what is on you, with no monitor session:
+a small server on your own machine that shows the same page from the hook
+records alone ("A board with no monitor session", below).
+
 ## Setup
 
 The files in this repo are set up for one machine. Three values are written
@@ -91,7 +95,7 @@ The hook runs outside the sandbox, so it runs from a copy that
 sandboxed sessions cannot edit. Copy, never symlink:
 
 ```bash
-mkdir -p ~/.claude/skills/monitor && cp SKILL.md board.html hook.py monitor_lib.py watch.py ~/.claude/skills/monitor/
+mkdir -p ~/.claude/skills/monitor && cp SKILL.md board.html hook.py monitor_lib.py serve.py watch.py ~/.claude/skills/monitor/
 ```
 
 ### 5. Add the hooks
@@ -163,10 +167,38 @@ inside the app, open the monitor session in its own window (right-click it in
 the sidebar): each title in its latest table is a link that switches the main
 window to that session.
 
+### A board with no monitor session
+
+`serve.py` shows the rows that are on you without a monitor session. Of the
+setup it needs steps 1, 2, 4 and 5. Start it in a terminal and leave it
+running, with your state folder:
+
+```bash
+/usr/bin/python3 ~/.claude/skills/monitor/serve.py "$HOME/<project>/.session-monitor"
+```
+
+Then open <http://127.0.0.1:8377/> in a browser. The page asks the server for
+its rows every 5 seconds, and each row says what the monitor's row for that
+session would say. A second argument picks another port.
+
+This board knows only what the hooks record, so it differs from the monitor's:
+
+- It shows every session with a question or a permission prompt open and a
+  hook record in the last 72 hours, in your `Active` group or not, and counts
+  the older ones in its footer. It has no working or idle rows.
+- **Dismiss** hides a row until its session records something new. The two
+  boards keep their dismissals apart: a row dismissed on one stays on the other.
+- A session's title is the one in the app's sidebar, once the session has
+  taken a prompt since `serve.py` was installed; until then its row shows the
+  session id.
+- A session that has run the monitor gets no row.
+- Nothing restarts the server: after a reboot, or when the terminal closes,
+  the page says it cannot reach it until you start it again.
+
 ## Updating
 
 After a `git pull`, repeat step 4 and type `/monitor` in the monitor session,
-which reloads the procedure.
+which reloads the procedure. Restart `serve.py` if it is running.
 
 ## Uninstalling
 
