@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.request
 
@@ -39,6 +40,10 @@ class Respond(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.state = self.tmp.name
         write_hook(self.state, "local_a", asking("Push?"))
+        # No test reads this machine's running sessions.
+        registry = unittest.mock.patch.object(serve.monitor_lib, "REGISTRY", os.path.join(self.state, "registry"))
+        registry.start()
+        self.addCleanup(registry.stop)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -90,7 +95,10 @@ class RealServer(unittest.TestCase):
         with tempfile.TemporaryDirectory() as state:
             write_hook(state, "local_a", asking("Push?"))
             server = subprocess.Popen(
-                [sys.executable, os.path.join(ROOT, "serve.py"), state, "0"], stdout=subprocess.PIPE, text=True
+                [sys.executable, os.path.join(ROOT, "serve.py"), state, "0"],
+                stdout=subprocess.PIPE,
+                text=True,
+                env=dict(os.environ, HOME=state),  # so it reads no running sessions of this machine
             )
             try:
                 url = server.stdout.readline().split()[-1]

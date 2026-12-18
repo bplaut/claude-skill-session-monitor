@@ -612,6 +612,11 @@ def monitor_title(rows, stamps):
     return "%d blocked · %d on you · %s · Monitor" % (blocked, on_you, local_hhmm(stamps["next_by"]))
 
 
+def row_order(row):
+    """A sort key for a board's rows: on the user first and blocked before the rest, then working, then idle, the newest first in each."""
+    return {"you": 0, "working": 1, "idle": 2}[row["state"]], not is_blocked(row), -since_time(row)
+
+
 def since_time(row):
     """When a row's `since` was, as a Unix time; 0 if it is not a time."""
     try:
@@ -630,8 +635,7 @@ def chat_table(rows, stamps):
     blocked, on_you = on_you_counts(rows)
     head = ("**%d blocked · %d on you**" % (blocked, on_you)) if on_you else "Nothing on you"
     lines = [head + " · checked " + stamps["checked_at"], "", "| | Session | What it needs | Where it stands |", "|---|---|---|---|"]
-    order = {"you": 0, "working": 1, "idle": 2}
-    ordered = sorted(rows.items(), key=lambda item: (order[item[1]["state"]], not is_blocked(item[1]), -since_time(item[1])))
+    ordered = sorted(rows.items(), key=lambda item: row_order(item[1]))
     for session, row in ordered:
         link = "[%s](#%s)" % (cell(row["title"]) or session, session)
         if row["state"] == "you":
@@ -727,13 +731,48 @@ def wake(state, text, show=False, me=None, now=None):
     return "\n".join(lines)
 
 
-# The board page shows a session only if its latest record is this recent. It
-# has no list of the app's Active group to go by.
+# The board page shows a row on the user only if the session's latest record
+# is this recent. It has no list of the app's Active group to go by.
 PAGE_WINDOW = datetime.timedelta(hours=72)
+
+# Claude Code keeps one JSON file here per running session process. The format
+# is its own and undocumented, so every reader of it must do without it.
+REGISTRY = os.path.join(os.path.expanduser("~"), ".claude", "sessions")
+
+
+def live_sessions(registry):
+    """The desktop sessions with a running Claude Code process, by `local_…` id: each one's title and whether the process is busy.
+
+    The board page reads these in place of the app's session list. The
+    format is not this repo's, so anything unexpected is skipped rather than
+    raised: a file that cannot be read or parsed, and an entry without a
+    session id and a status. Of two entries for one session the later-updated
+    wins. A folder that cannot be listed gives no sessions.
+    """
+    try:
+        names = sorted(os.listdir(registry))
+    except OSError:
+        return {}
+    newest = {}
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        try:
+            entry = read_json(os.path.join(registry, name), None)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(entry, dict) or not isinstance(entry.get("hostSessionId"), str) or not isinstance(entry.get("status"), str):
+            continue
+        session, updated = entry["hostSessionId"], entry.get("updatedAt")
+        if not isinstance(updated, (int, float)):
+            updated = 0
+        if session not in newest or updated >= newest[session][0]:
+            newest[session] = (updated, {"title": entry.get("name"), "busy": entry["status"] == "busy"})
+    return {session: live for session, (_, live) in newest.items()}
 
 
 def session_title(records, session):
-    """A session's title for the board page, which has no session list to read it from.
+    """The title of a session with no running process, for the board page.
 
     The app keeps the sidebar title in `custom-title.json`, in the folder
     named after the transcript. Without a readable one, the title is the
@@ -774,20 +813,26 @@ def page_dismiss(state, session, now=None):
     write_json(os.path.join(directory, session + ".json"), {"at": now.isoformat(timespec="seconds")})
 
 
-def page_board(state, now=None):
-    """The document the board page shows when no model runs it: the rows on the user, from the hook records alone.
+def page_board(state, now=None, registry=None):
+    """The document the board page shows when no model runs it, from the hook records and the running sessions.
 
-    Each row is `decide_row`'s, so it says what the monitor's row says. The
-    page cannot know which sessions are in the Active group or running, so it
-    shows only rows on the user, from sessions with a record inside
-    PAGE_WINDOW, and counts the rest in `older`. It leaves out every session
-    that has run the monitor and each row dismissed on the page. Blocked rows
-    come first, then the newest. It writes nothing.
+    Each row is `decide_row`'s, so it says what the monitor's row says. A
+    session with hook records and a running process (`live_sessions`) always
+    has a row, with the process's title; the process's busy flag stands in
+    for the app's `isRunning`, so a turn left open reads as working only
+    while the process is busy. A session without a process has a row only
+    while it is on the user and its latest record is inside PAGE_WINDOW;
+    `older` counts those past it. A row
+    dismissed on the page reads as dismissed, or is left out when the session
+    has no process. No session that has run the monitor has a row. Rows on
+    the user come first, blocked ones before the rest, then working, then
+    idle, the newest first in each. It writes nothing.
     """
     now = now or datetime.datetime.now().astimezone()
     stored = read_json(os.path.join(state, "monitor.json"), {})
     monitors = set(stored.get("owners", [])) | {stored.get("owner")}
     dismissals = dict(session_files(os.path.join(state, "page", "dismissals"), ".json"))
+    live = live_sessions(registry or REGISTRY)
     rows, older = [], 0
     for session, path in hook_files(state):
         if session in monitors:
@@ -796,18 +841,22 @@ def page_board(state, now=None):
             records, _ = read_records(f.read())
         if not records:
             continue
+        process = live.get(session)
+        dismissal = read_json(dismissals[session], {}) if session in dismissals else None
+        if dismissal and not page_dismissal_holds(dismissal.get("at"), records):
+            dismissal = None
         latest = records[-1].get("ts")
-        row = decide_row(records, False, None, latest, now)
-        if row["state"] != "you":
-            continue
-        if session in dismissals and page_dismissal_holds(read_json(dismissals[session], {}).get("at"), records):
-            continue
-        age = seconds_since(latest, now)
-        if age is not None and age > PAGE_WINDOW.total_seconds():
-            older += 1
-            continue
-        rows.append(dict(row, sessionId=session, title=session_title(records, session)))
-    rows.sort(key=lambda row: (not row["blocked"], -since_time(row)))
+        row = decide_row(records, bool(process and process["busy"]), dismissal, latest, now)
+        if not process:
+            if row["state"] != "you":
+                continue
+            age = seconds_since(latest, now)
+            if age is not None and age > PAGE_WINDOW.total_seconds():
+                older += 1
+                continue
+        title = (process and process["title"]) or session_title(records, session)
+        rows.append(dict(row, sessionId=session, title=title))
+    rows.sort(key=row_order)
     return {"renderedAt": now.strftime("%H:%M:%S"), "rows": rows, "older": older}
 
 

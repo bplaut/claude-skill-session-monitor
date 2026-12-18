@@ -697,9 +697,61 @@ class SessionTitle(unittest.TestCase):
         self.assertEqual(monitor_lib.session_title([rec("reply", 9, head="go"), rec("stop", 8)], "local_a"), "local_a")
 
 
+class LiveSessions(unittest.TestCase):
+    def test_the_running_sessions_by_id(self):
+        with tempfile.TemporaryDirectory() as registry:
+            entries = {
+                "11.json": {"hostSessionId": "local_a", "name": "Old name", "status": "busy", "updatedAt": 1},
+                "12.json": {"hostSessionId": "local_a", "name": "A's title", "status": "idle", "updatedAt": 2},
+                "13.json": {"hostSessionId": "local_b", "name": "B's title", "status": "busy", "updatedAt": 1},
+                "14.json": {"name": "No desktop session", "status": "idle"},
+                # Not entries as this code knows them: neither may displace a good one or stop the read.
+                "16.json": {"hostSessionId": "local_b", "updatedAt": 5},
+                "17.json": {"hostSessionId": "local_b", "name": "Other clock", "status": "idle", "updatedAt": "2026-11-22"},
+            }
+            for name, entry in entries.items():
+                with open(os.path.join(registry, name), "w") as f:
+                    json.dump(entry, f)
+            for name, text in (("15.json", '{"hostSessionId": "local_c", "na'), ("12.abc.key", "secret")):
+                with open(os.path.join(registry, name), "w") as f:
+                    f.write(text)
+            self.assertEqual(
+                monitor_lib.live_sessions(registry),
+                {"local_a": {"title": "A's title", "busy": False}, "local_b": {"title": "B's title", "busy": True}},
+            )
+            self.assertEqual(monitor_lib.live_sessions(os.path.join(registry, "missing")), {})
+
+
 class PageBoard(StateCase):
     def board(self):
-        return monitor_lib.page_board(self.state, now=NOW)
+        return monitor_lib.page_board(self.state, now=NOW, registry=self.path("registry"))
+
+    def live(self, session, title, status="idle"):
+        """Record that a session has a running Claude Code process."""
+        self.write_json(os.path.join("registry", session + ".json"), {"hostSessionId": session, "name": title, "status": status})
+
+    def test_a_running_session_not_on_the_user_is_listed_below_with_its_title(self):
+        self.hook("local_ask", box_rec(30, "Asked.", ask="Push?"), rec("stop", 29))
+        self.hook("local_idle", box_rec(5, "All done."), rec("stop", 4))
+        self.hook("local_busy", box_rec(50, "Earlier."), rec("stop", 49), rec("reply", 10, head="go on"))
+        self.hook("local_closed", box_rec(5, "All done."), rec("stop", 4))
+        self.live("local_ask", "Asker")
+        self.live("local_idle", "Idle one")
+        self.live("local_busy", "Busy one", status="busy")
+        rows = self.board()["rows"]
+        self.assertEqual(
+            [(row["sessionId"], row["state"], row["title"]) for row in rows],
+            [("local_ask", "you", "Asker"), ("local_busy", "working", "Busy one"), ("local_idle", "idle", "Idle one")],
+        )
+        self.assertEqual(rows[2]["what"], "All done.")
+
+    def test_a_dismissed_row_of_a_running_session_is_listed_as_dismissed(self):
+        self.hook("local_a", box_rec(5, "Asked.", ask="Go?"), rec("stop", 4))
+        self.live("local_a", "A")
+        monitor_lib.page_dismiss(self.state, "local_a", now=NOW)
+        (row,) = self.board()["rows"]
+        at = monitor_lib.local_hhmm(NOW.isoformat(timespec="seconds"))
+        self.assertEqual((row["state"], row["what"]), ("idle", "Dismissed by you at %s." % at))
 
     def ids(self):
         return [row["sessionId"] for row in self.board()["rows"]]
