@@ -169,7 +169,7 @@ window to that session.
 
 ### A board with no monitor session
 
-`serve.py` shows the rows that are on you without a monitor session. Of the
+`serve.py` shows your sessions without a monitor session. Of the
 setup it needs steps 1, 2, 4 and 5. Start it in a terminal and leave it
 running, with your state folder:
 
@@ -181,11 +181,13 @@ Then open <http://127.0.0.1:8377/> in a browser. The page asks the server for
 its rows every 5 seconds, and each row says what the monitor's row for that
 session would say. A second argument picks another port.
 
-This board knows only what the hooks record and which sessions are running, so
-it differs from the monitor's:
+This board knows only what the hooks record, which sessions are running and
+what the desktop app's own session records say, so it differs from the
+monitor's:
 
 - It does not know your `Active` group. It lists every session that has a
-  running Claude Code process and has recorded anything, which is roughly the
+  running Claude Code process, has recorded anything and is not archived,
+  which is roughly the
   sessions you have open in the app, and reads each one's title and whether it
   is busy from the file Claude Code keeps per running process in
   `~/.claude/sessions`. That file's
@@ -193,12 +195,18 @@ it differs from the monitor's:
   page falls back to the rows that are on you, with the titles below.
 - A session with no running process has a row only while it is on you and has
   a hook record in the last 72 hours; the footer counts the older ones.
+- A session you archived or deleted has no row and is not counted. The page
+  reads which sessions those are, and the title of a session with no running process,
+  from the records the desktop app keeps on a Mac in
+  `~/Library/Application Support/Claude/claude-code-sessions`. Their format is
+  also undocumented: without them, such sessions are treated like any other
+  and titles come from the hook records, as below.
 - **Dismiss** sets a row aside until its session records something new: a
   running session's row moves down to idle, and any other row is hidden. The two
   boards keep their dismissals apart: a row dismissed on one stays on the other.
-- A session with no running process gets its sidebar title once it has taken
-  a prompt since `serve.py` was installed; until then its row shows the
-  session id.
+- Without the app's record of it, a session with no running process gets its
+  sidebar title once it has taken a prompt since `serve.py` was installed;
+  until then its row shows the session id.
 - A session that has run the monitor gets no row.
 - Nothing restarts the server: after a reboot, or when the terminal closes,
   the page says it cannot reach it until you start it again.

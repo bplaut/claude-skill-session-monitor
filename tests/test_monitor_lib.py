@@ -722,9 +722,53 @@ class LiveSessions(unittest.TestCase):
             self.assertEqual(monitor_lib.live_sessions(os.path.join(registry, "missing")), {})
 
 
+class AppStore(StateCase):
+    """The desktop app's own session records: a folder per account, an index of the archived and a file per session."""
+
+    def test_the_archived_and_deleted_sessions_of_every_account(self):
+        self.write_json("app/u1/o1/archived-sessions.idx", {"v": 1, "archived": ["local_a", "local_b"]})
+        self.write_json("app/u2/o2/archived-sessions.idx", {"v": 1, "archived": ["local_c", 7]})
+        self.write_json("app/u3/o3/archived-sessions.idx", ["local_d"])
+        os.makedirs(self.path("app", "u4", "o4"))
+        with open(self.path("app", "u4", "o4", "archived-sessions.idx"), "w") as f:
+            f.write('{"v": 1, "archived": ["local_e"')
+        for marker in ("u1/o1/deleted_f", "u2/o2/deleted_g"):
+            with open(self.path("app", marker), "w"):
+                pass
+        self.assertEqual(monitor_lib.closed_sessions(self.path("app")), {"local_a", "local_b", "local_c", "local_f", "local_g"})
+        self.assertEqual(monitor_lib.closed_sessions(self.path("missing")), set())
+
+    def test_the_title_the_app_keeps_for_a_session(self):
+        self.write_json("app/u1/o1/local_a.json", {"sessionId": "local_a", "title": "A's title"})
+        self.write_json("app/u1/o1/local_b.json", {"sessionId": "local_b", "title": ""})
+        self.write_json("app/u1/o1/local_c.json", ["not a record"])
+        self.write_json("app/u2/o2/local_d.json", {"sessionId": "local_d", "title": "D's title"})
+        self.assertEqual(monitor_lib.stored_title(self.path("app"), "local_a"), "A's title")
+        self.assertEqual(monitor_lib.stored_title(self.path("app"), "local_d"), "D's title")
+        for session in ("local_b", "local_c", "local_missing"):
+            self.assertIsNone(monitor_lib.stored_title(self.path("app"), session))
+
+
 class PageBoard(StateCase):
     def board(self):
-        return monitor_lib.page_board(self.state, now=NOW, registry=self.path("registry"))
+        return monitor_lib.page_board(self.state, now=NOW, registry=self.path("registry"), app_store=self.path("app"))
+
+    def test_an_archived_or_deleted_session_has_no_row_and_is_not_counted(self):
+        hours = 60
+        for session, age in (("local_kept", 5), ("local_archived", 5), ("local_archived_old", 73 * hours), ("local_archived_running", 5), ("local_deleted", 5), ("local_deleted_old", 73 * hours)):
+            self.hook(session, box_rec(age, "Asked.", ask="Go?"), rec("stop", age - 1))
+        self.live("local_archived_running", "Running")
+        self.write_json("app/u1/o1/archived-sessions.idx", {"v": 1, "archived": ["local_archived", "local_archived_old", "local_archived_running"]})
+        for marker in ("deleted_deleted", "deleted_deleted_old"):
+            self.write_json("app/u1/o1/" + marker, {})
+        board = self.board()
+        self.assertEqual([row["sessionId"] for row in board["rows"]], ["local_kept"])
+        self.assertEqual(board["older"], 0)
+
+    def test_a_session_with_no_process_takes_the_apps_title(self):
+        self.hook("local_a", rec("reply", 6, head="go", title="Recorded title"), box_rec(5, "Asked.", ask="Go?"), rec("stop", 4))
+        self.write_json("app/u1/o1/local_a.json", {"sessionId": "local_a", "title": "The app's title"})
+        self.assertEqual(self.board()["rows"][0]["title"], "The app's title")
 
     def live(self, session, title, status="idle"):
         """Record that a session has a running Claude Code process."""

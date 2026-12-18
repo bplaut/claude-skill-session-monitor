@@ -13,6 +13,7 @@ system interpreter.
 import bisect
 import collections
 import datetime
+import glob
 import json
 import os
 import re
@@ -740,13 +741,26 @@ PAGE_WINDOW = datetime.timedelta(hours=72)
 REGISTRY = os.path.join(os.path.expanduser("~"), ".claude", "sessions")
 
 
+def read_foreign_json(path):
+    """A JSON file Claude Code or the desktop app keeps, as a dict, or an empty one.
+
+    Their formats are not this repo's and a file may be caught mid-write, so
+    one that is missing, unreadable, unparseable or not an object reads as
+    empty rather than raising.
+    """
+    try:
+        value = read_json(path, None)
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 def live_sessions(registry):
     """The desktop sessions with a running Claude Code process, by `local_…` id: each one's title and whether the process is busy.
 
     The board page reads these in place of the app's session list. The
-    format is not this repo's, so anything unexpected is skipped rather than
-    raised: a file that cannot be read or parsed, and an entry without a
-    session id and a status. Of two entries for one session the later-updated
+    format is not this repo's, so an entry without a session id and a status
+    is skipped, like a file that cannot be read. Of two entries for one session the later-updated
     wins. A folder that cannot be listed gives no sessions.
     """
     try:
@@ -757,11 +771,8 @@ def live_sessions(registry):
     for name in names:
         if not name.endswith(".json"):
             continue
-        try:
-            entry = read_json(os.path.join(registry, name), None)
-        except (OSError, ValueError):
-            continue
-        if not isinstance(entry, dict) or not isinstance(entry.get("hostSessionId"), str) or not isinstance(entry.get("status"), str):
+        entry = read_foreign_json(os.path.join(registry, name))
+        if not isinstance(entry.get("hostSessionId"), str) or not isinstance(entry.get("status"), str):
             continue
         session, updated = entry["hostSessionId"], entry.get("updatedAt")
         if not isinstance(updated, (int, float)):
@@ -771,20 +782,48 @@ def live_sessions(registry):
     return {session: live for session, (_, live) in newest.items()}
 
 
-def session_title(records, session):
-    """The title of a session with no running process, for the board page.
+# Where the desktop app keeps its own record of every session: a folder per
+# account, holding a file per session, an index of the archived ones and an
+# empty `deleted_<id>` file for each one deleted.
+APP_STORE = os.path.join(os.path.expanduser("~"), "Library", "Application Support", "Claude", "claude-code-sessions")
 
-    The app keeps the sidebar title in `custom-title.json`, in the folder
-    named after the transcript. Without a readable one, the title is the
-    latest a prompt record kept, and without that the session id.
+
+def app_files(app_store, pattern):
+    """The files matching `pattern` in the account folders of the app's session records."""
+    return sorted(glob.glob(os.path.join(glob.escape(app_store), "*", "*", pattern)))
+
+
+def closed_sessions(app_store):
+    """The ids of the sessions archived or deleted in the desktop app, which the board page leaves out."""
+    closed = set()
+    for path in app_files(app_store, "archived-sessions.idx"):
+        listed = read_foreign_json(path).get("archived")
+        if isinstance(listed, list):
+            closed.update(session for session in listed if isinstance(session, str))
+    for path in app_files(app_store, "deleted_*"):
+        closed.add("local_" + os.path.basename(path)[len("deleted_"):])
+    return closed
+
+
+def stored_title(app_store, session):
+    """The sidebar title in the desktop app's record of a session, or None without a readable one."""
+    for path in app_files(app_store, glob.escape(session + ".json")):
+        title = read_foreign_json(path).get("title")
+        if isinstance(title, str) and title:
+            return title
+    return None
+
+
+def session_title(records, session):
+    """The title of a session from what the hooks recorded, for the board page.
+
+    The app also keeps the sidebar title in `custom-title.json`, in the
+    folder named after the transcript. Without a readable one, the title is
+    the latest a prompt record kept, and without that the session id.
     """
     transcript = next((r["transcript_path"] for r in reversed(records) if isinstance(r.get("transcript_path"), str)), None)
     if transcript:
-        try:
-            with open(os.path.join(os.path.splitext(transcript)[0], "custom-title.json")) as f:
-                title = json.load(f).get("customTitle")
-        except (OSError, ValueError, AttributeError):
-            title = None
+        title = read_foreign_json(os.path.join(os.path.splitext(transcript)[0], "custom-title.json")).get("customTitle")
         if isinstance(title, str) and title:
             return title
     return next((r["title"] for r in reversed(records) if isinstance(r.get("title"), str) and r["title"]), session)
@@ -813,29 +852,33 @@ def page_dismiss(state, session, now=None):
     write_json(os.path.join(directory, session + ".json"), {"at": now.isoformat(timespec="seconds")})
 
 
-def page_board(state, now=None, registry=None):
-    """The document the board page shows when no model runs it, from the hook records and the running sessions.
+def page_board(state, now=None, registry=None, app_store=None):
+    """The document the board page shows when no model runs it, from the hook records, the running sessions and the app's session records.
 
     Each row is `decide_row`'s, so it says what the monitor's row says. A
-    session with hook records and a running process (`live_sessions`) always
-    has a row, with the process's title; the process's busy flag stands in
+    session with hook records and a running process (`live_sessions`) has a
+    row whatever its state, with the process's title; the process's busy flag stands in
     for the app's `isRunning`, so a turn left open reads as working only
     while the process is busy. A session without a process has a row only
     while it is on the user and its latest record is inside PAGE_WINDOW;
-    `older` counts those past it. A row
-    dismissed on the page reads as dismissed, or is left out when the session
-    has no process. No session that has run the monitor has a row. Rows on
-    the user come first, blocked ones before the rest, then working, then
-    idle, the newest first in each. It writes nothing.
+    `older` counts those past it. Such a row's title is the one in the
+    app's record of the session (`stored_title`), else `session_title`'s. A
+    row dismissed on the page reads as dismissed, or is left out when the
+    session has no process. A session archived or deleted in the app, or one
+    that has run the monitor, has no row and is not counted. Rows on the user come
+    first, blocked ones before the rest, then working, then idle, the newest
+    first in each. It writes nothing.
     """
     now = now or datetime.datetime.now().astimezone()
     stored = read_json(os.path.join(state, "monitor.json"), {})
     monitors = set(stored.get("owners", [])) | {stored.get("owner")}
     dismissals = dict(session_files(os.path.join(state, "page", "dismissals"), ".json"))
     live = live_sessions(registry or REGISTRY)
+    app_store = app_store or APP_STORE
+    closed = closed_sessions(app_store)
     rows, older = [], 0
     for session, path in hook_files(state):
-        if session in monitors:
+        if session in monitors or session in closed:
             continue
         with open(path, "rb") as f:
             records, _ = read_records(f.read())
@@ -854,7 +897,7 @@ def page_board(state, now=None, registry=None):
             if age is not None and age > PAGE_WINDOW.total_seconds():
                 older += 1
                 continue
-        title = (process and process["title"]) or session_title(records, session)
+        title = (process and process["title"]) or stored_title(app_store, session) or session_title(records, session)
         rows.append(dict(row, sessionId=session, title=title))
     rows.sort(key=row_order)
     return {"renderedAt": now.strftime("%H:%M:%S"), "rows": rows, "older": older}

@@ -1,11 +1,11 @@
 #!/usr/bin/python3
-"""The board page's local server: shows which sessions are waiting on you, with no model in between.
+"""The board page's local server: shows your sessions and which are waiting on you, with no model in between.
 
     /usr/bin/python3 serve.py <state> [port]
 
-It serves board.html, which asks it every few seconds for the rows on you,
-decided from the hook records by the same code the monitor uses, and tells
-it when you dismiss one. It listens on this machine only.
+It serves board.html, which asks it every few seconds for its rows, decided
+from the hook records by the same code the monitor uses, and tells it when
+you dismiss one. It listens on this machine only.
 """
 
 import http.server

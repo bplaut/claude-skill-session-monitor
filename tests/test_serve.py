@@ -40,10 +40,11 @@ class Respond(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.state = self.tmp.name
         write_hook(self.state, "local_a", asking("Push?"))
-        # No test reads this machine's running sessions.
-        registry = unittest.mock.patch.object(serve.monitor_lib, "REGISTRY", os.path.join(self.state, "registry"))
-        registry.start()
-        self.addCleanup(registry.stop)
+        # No test reads this machine's running sessions or the app's records of them.
+        for name in ("REGISTRY", "APP_STORE"):
+            elsewhere = unittest.mock.patch.object(serve.monitor_lib, name, os.path.join(self.state, name))
+            elsewhere.start()
+            self.addCleanup(elsewhere.stop)
 
     def tearDown(self):
         self.tmp.cleanup()
