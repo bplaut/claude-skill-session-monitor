@@ -40,10 +40,23 @@ class Watcher:
         return list(self.lines)
 
 
-def append(state, session, kind):
+def append(state, session, kind, **fields):
     os.makedirs(os.path.join(state, "hooks"), exist_ok=True)
     with open(os.path.join(state, "hooks", session + ".jsonl"), "a") as f:
-        f.write(json.dumps({"ts": "t", "kind": kind}) + "\n")
+        f.write(json.dumps(dict({"ts": monitor_lib.now_iso(), "kind": kind}, **fields)) + "\n")
+
+
+def ask(state, session):
+    """A turn that ends with a question for the user."""
+    append(state, session, "box", ask="Push?", actions=["Yes"], blocked=False, recap="Ran it.")
+    append(state, session, "stop")
+
+
+def wake(state):
+    """A wake by the monitor, with local_a the one session on its board."""
+    with open(os.path.join(state, "monitor.json"), "w") as f:
+        json.dump({"owner": "local_me"}, f)
+    monitor_lib.wake(state, "local_a=t=0=A\n", me="local_me")
 
 
 class Watch(unittest.TestCase):
@@ -63,22 +76,33 @@ class Watch(unittest.TestCase):
         self.watchers.append(watcher)
         return watcher
 
-    def test_a_grown_hook_file_is_announced_once(self):
-        append(self.state, "local_a", "stop")
+    def test_a_new_ask_is_announced_once(self):
+        wake(self.state)
+        ask(self.state, "local_a")
         watcher = self.watch()
         watcher.wait_for(1)
         time.sleep(0.5)
         self.assertEqual(watcher.stop(), ["CHANGED"])
 
-    def test_the_same_file_growing_again_after_a_read_is_announced_again(self):
-        append(self.state, "local_a", "stop")
+    def test_an_ask_cleared_after_a_read_is_announced_again(self):
+        wake(self.state)
+        ask(self.state, "local_a")
         watcher = self.watch()
         self.assertEqual(watcher.wait_for(1), ["CHANGED"])
-        with open(os.path.join(self.state, "monitor.json"), "w") as f:
-            json.dump({"owner": "local_me"}, f)
-        monitor_lib.wake(self.state, "local_a=t=0=A\n", me="local_me")
-        append(self.state, "local_a", "stop")
+        wake(self.state)
+        append(self.state, "local_a", "reply", head="yes")
         self.assertEqual(watcher.wait_for(2), ["CHANGED", "CHANGED"])
+
+    def test_growth_that_leaves_what_is_on_the_user_unchanged_prints_nothing(self):
+        wake(self.state)
+        append(self.state, "local_a", "reply", head="carry on")
+        append(self.state, "local_a", "stop", text="Done.")
+        watcher = self.watch()
+        time.sleep(0.5)
+        self.assertEqual(list(watcher.lines), [])
+        # The same file growing again with a question is announced, though its earlier growth was not.
+        ask(self.state, "local_a")
+        self.assertEqual(watcher.wait_for(1), ["CHANGED"])
 
     def test_nothing_pending_prints_nothing(self):
         watcher = self.watch()

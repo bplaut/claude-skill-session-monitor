@@ -11,9 +11,11 @@ are waiting on you and what each needs, and which are working or idle.
    when its turns start and end, and what each turn's closing message said, to
    `<state>/hooks/<session id>.jsonl`.
 2. **`watch.py`** runs in the background of the monitor session. It prints a
-   line, which wakes the monitor, when a watched hook file grows. The Monitor
+   line, which wakes the monitor, when what is on you changes: a session on
+   the board opens or closes a question or a permission prompt. The Monitor
    tool stops it every 30 minutes; the monitor restarts it, and also runs a
-   wake if its last one was over 45 minutes ago.
+   wake if a watched hook file has grown since its last one, or that one was
+   over 45 minutes ago.
 3. **`SKILL.md`** is the `/monitor` procedure the monitor session follows. On
    each wake it lists the Active sessions, saves the board page's dismissals
    into `<state>/inbox`, and passes the session list to `monitor_lib.py wake`.
@@ -115,7 +117,8 @@ mid-tier model is enough. Then type:
 ```
 
 It replies with the board as a table. From then on it runs by itself, and
-prints the table again each time a row changes.
+prints the table again when what is on you changes, and within about 30
+minutes of any other row changing.
 
 ### 7. Open the board
 
@@ -153,9 +156,9 @@ idle at once; the monitor applies it at its next wake.
 
 The app does not let a web page open a session, so the board page's links only
 work from a browser. Chat links do work in the app, and the monitor prints the
-board in chat each time a row changes. To keep a clickable board inside the
-app, open the monitor session in its own window (right-click it in the
-sidebar): each title in its latest table is a link that switches the main
+board in chat at each wake that finds a row changed. To keep a clickable board
+inside the app, open the monitor session in its own window (right-click it in
+the sidebar): each title in its latest table is a link that switches the main
 window to that session.
 
 ## Updating
@@ -172,9 +175,12 @@ Copy `~/.claude/settings.json.before-monitor` back over
 
 - A permission-prompt row can stay up while a command you approved is still
   running: the hook learns a prompt was answered only when its tool finishes.
+- A working or idle row is refreshed at the monitor's next wake, so it can
+  be up to about 30 minutes behind its session.
 - A session added to `Active` appears, and one archived or moved out of it
-  leaves, at the monitor's next wake: the next time any watched session
-  changes, or up to about 75 minutes away. `/monitor` does it at once.
+  leaves, at the monitor's next wake: the next time what is on you changes,
+  within about 30 minutes if a watched session has done anything, or up to
+  about 75 minutes away. `/monitor` does it at once.
 - A dismissal reaches the chat board at the monitor's next wake, which can be
   up to about 75 minutes away: the watcher cannot see the page's database.
   `/monitor` applies it at once.
@@ -182,8 +188,8 @@ Copy `~/.claude/settings.json.before-monitor` back over
   wake sees nothing new to print. The next row change, or a typed `/monitor`,
   prints it again.
 - When a wake cannot list the Active group, the board keeps its last rows with
-  a note, and further changes in the sessions that woke it go unannounced
-  until another session changes, the watcher's next expiry, or `/monitor`.
+  a note, and the change that woke it goes unannounced until what is on you
+  changes again, the watcher's next expiry, or `/monitor`.
 - A session waiting on a run shows as idle, with its own recap. When the run
   ends, the session's waiter wakes it, and its question puts it on you.
 - A session's own scheduled loop tick is recorded as a reply from you, so it

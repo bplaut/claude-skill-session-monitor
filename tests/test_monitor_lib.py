@@ -507,14 +507,26 @@ class StartAndStop(unittest.TestCase):
     def start(self, take=False, me=ME):
         return monitor_lib.start(self.tmp.name, "task2", take=take, me=me, now=NOW)
 
-    def test_start_names_the_previous_watcher_and_says_when_a_wake_is_due(self):
+    def test_start_says_when_a_wake_is_due_and_names_the_previous_watcher_on_a_take(self):
         self.store(lastWake=at(50))
         output = self.start()
-        self.assertIn("previous: task1", output)
         self.assertIn("due", output.split())
         self.assertEqual(self.stored()["watcherTaskId"], "task2")
+        # At an expiry the previous watcher has already gone, so only a typed /monitor names it.
+        self.assertNotIn("previous:", output)
+        self.store(lastWake=at(50))
+        self.assertIn("previous: task1", self.start(take=True))
         self.store(lastWake=at(10))
         self.assertNotIn("due", self.start().split())
+
+    def test_a_wake_is_due_at_an_expiry_when_a_watched_hook_file_has_grown(self):
+        self.store()
+        monitor_lib.wake(self.tmp.name, "local_a=t1=0=A\n", me=self.ME, now=NOW)
+        self.assertNotIn("due", monitor_lib.start(self.tmp.name, "task2", me=self.ME, now=NOW).split())
+        os.makedirs(os.path.join(self.tmp.name, "hooks"))
+        with open(os.path.join(self.tmp.name, "hooks", "local_a.jsonl"), "w") as f:
+            f.write(json.dumps(rec("stop", 0)) + "\n")
+        self.assertIn("due", monitor_lib.start(self.tmp.name, "task3", me=self.ME, now=NOW).split())
 
     def test_start_without_take_refuses_another_owner_or_a_stopped_monitor(self):
         for fields, me in (({}, "local_other"), ({"stopped": "11:00"}, self.ME)):

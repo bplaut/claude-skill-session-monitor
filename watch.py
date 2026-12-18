@@ -3,7 +3,9 @@
 
 The monitor session runs this in the background. Each line printed wakes it:
 
-  CHANGED   watched hook files have grown past what the monitor's last wake read
+  CHANGED   what is on the user has changed since the monitor's last wake: a
+            session on the board opened or closed a question or a permission
+            prompt. Other growth of the hook files waits for the next wake.
   TICK      a heartbeat; its default period outlasts the Monitor tool's
             30-minute cap, so in use the watcher's expiry notice is the heartbeat
 
@@ -38,17 +40,20 @@ def main(argv):
     announced = None
     next_tick = time.monotonic() + tick
     while True:
-        pending = monitor_lib.pending_changes(state)
-        try:
-            read_at = os.path.getmtime(offsets_path)
-        except FileNotFoundError:
-            read_at = None
-        # Say each set of changes once per read by the monitor. While it is
-        # mid-turn it cannot read them, and repeating the line would only queue
-        # more wakes; once it has read, the same file growing again is news.
-        if pending and (pending, read_at) != announced:
-            print("CHANGED", flush=True)
-        announced = (pending, read_at)
+        # What is on the user can only have changed if a watched hook file
+        # grew, so the files are parsed only then.
+        if monitor_lib.pending_changes(state):
+            on_you, at_last_wake = monitor_lib.watched_on_you(state)
+            try:
+                read_at = os.path.getmtime(offsets_path)
+            except FileNotFoundError:
+                read_at = None
+            # Say each change once per read by the monitor. While it is mid-turn
+            # it cannot read the change, and repeating the line would only queue
+            # more wakes; once it has read, the same items coming back are news.
+            if on_you != at_last_wake and (on_you, read_at) != announced:
+                print("CHANGED", flush=True)
+                announced = (on_you, read_at)
         if time.monotonic() >= next_tick:
             print("TICK", flush=True)
             next_tick = time.monotonic() + tick

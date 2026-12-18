@@ -350,6 +350,13 @@ def set_aside_holds(set_aside, activity, items):
     return not any(is_later(item.get("ts"), set_aside.get("at")) for item in opened)
 
 
+def held_set_aside(set_aside, activity, records):
+    """The set-aside if there is one and it still holds for a session with these hook records, else None."""
+    if set_aside and set_aside_holds(set_aside, activity, open_items(records)):
+        return set_aside
+    return None
+
+
 def seconds_since(ts, now):
     """Whole seconds from an ISO time to `now`, or None if `ts` is not one."""
     try:
@@ -655,11 +662,9 @@ def wake(state, text, show=False, me=None, now=None):
     rows, kept_asides = {}, {}
     for s in sessions:
         session_records = records.get(s["id"], [])
-        aside = set_asides.get(s["id"])
-        if aside and set_aside_holds(aside, s["lastActivityAt"], open_items(session_records)):
+        aside = held_set_aside(set_asides.get(s["id"]), s["lastActivityAt"], session_records)
+        if aside:
             kept_asides[s["id"]] = aside
-        else:
-            aside = None
         row = decide_row(session_records, s["running"], aside, s["lastActivityAt"], now)
         rows[s["id"]] = dict(row, title=s["title"], lastActivityAt=s["lastActivityAt"])
 
@@ -682,8 +687,8 @@ def wake(state, text, show=False, me=None, now=None):
     return "\n".join(lines)
 
 
-# The monitor wakes at a watcher expiry only when its last wake is older than
-# this, so an idle monitor wakes about hourly.
+# With no watched hook file grown, the monitor wakes at a watcher expiry only
+# when its last wake is older than this, so an idle monitor wakes about hourly.
 DUE_AFTER = datetime.timedelta(minutes=45)
 
 
@@ -694,6 +699,12 @@ def start(state, task_id, take=False, me=None, now=None):
     cleared. Without it (a watcher expiry) another owner or a stop refuses, and
     nothing is written, so an old session's expiring watcher cannot take the
     monitor back.
+
+    `previous:` names a watcher to stop. Only a take prints it: at an expiry
+    the recorded watcher is the one that just ended. `due` says a wake should
+    follow: the last one is older than DUE_AFTER, or a watched hook file has
+    grown since it, which the watcher does not announce while what is on the
+    user stays the same.
     """
     me = me if me is not None else os.environ.get("CLAUDE_CODE_HOST_SESSION_ID")
     now = now or datetime.datetime.now().astimezone()
@@ -709,10 +720,10 @@ def start(state, task_id, take=False, me=None, now=None):
         if refused:
             return refused
     previous = stored.get("watcherTaskId")
-    if previous and previous != task_id:
+    if take and previous and previous != task_id:
         lines.append("previous: %s" % previous)
     last = stored.get("lastWake")
-    if not last or seconds_since(last, now) > DUE_AFTER.total_seconds():
+    if not last or seconds_since(last, now) > DUE_AFTER.total_seconds() or pending_changes(state):
         lines.append("due")
     os.makedirs(state, exist_ok=True)
     write_json(path, dict(stored, watcherTaskId=task_id))
@@ -746,6 +757,36 @@ def pending_changes(state):
         for s, path in hook_files(state)
         if (watching is None or s in watching) and os.path.getsize(path) > offsets["hooks"].get(s, 0)
     ]
+
+
+def on_you_keys(rows):
+    """What a board's rows put on the user: (session id, what, since) for each row in state "you"."""
+    return {(session, row["what"], row["since"]) for session, row in rows.items() if row["state"] == "you"}
+
+
+def watched_on_you(state):
+    """What is on the user now, and what was at the last wake, each as on_you_keys.
+
+    Read-only, for the watcher. The two differ when a session on the board has
+    opened or closed a question or a permission prompt since the last wake.
+    "Now" is decided from each board session's hook file as it stands, with the
+    `lastActivityAt` and set-aside the last wake stored for it. A session that
+    is not on the board yet is on neither side.
+    """
+    stored = read_json(os.path.join(state, "monitor.json"), {})
+    rows, set_asides = stored.get("rows", {}), stored.get("setAside", {})
+    paths = dict(hook_files(state))
+    now = datetime.datetime.now().astimezone()
+    current = {}
+    for session, row in rows.items():
+        records = []
+        if session in paths:
+            with open(paths[session], "rb") as f:
+                records, _ = read_records(f.read())
+        aside = held_set_aside(set_asides.get(session), row["lastActivityAt"], records)
+        # `running` and `now` only tell a working row from an idle one, so they do not change the keys.
+        current[session] = decide_row(records, False, aside, row["lastActivityAt"], now)
+    return on_you_keys(current), on_you_keys(rows)
 
 
 USAGE = """usage:
