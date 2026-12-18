@@ -431,6 +431,13 @@ class Wake(unittest.TestCase):
         # The blocked session comes first, though the other one asked later.
         self.assertLess(chat.index("Which cue?"), chat.index("Push?"))
 
+    def test_a_question_that_becomes_blocked_reprints_the_chat_table(self):
+        self.hook("local_a", box_rec(5, "Ran it.", ask="Push?"), rec("stop", 4))
+        self.wake(self.STDIN)
+        self.assertNotIn("chat:", self.wake(self.STDIN))
+        self.hook("local_a", box_rec(3, "Ran it.", ask="Push?", blocked=True), rec("stop", 2))
+        self.assertIn("**1 blocked · 1 on you**", self.wake(self.STDIN))
+
     def test_rows_stored_before_blocked_existed_still_make_a_board(self):
         self.hook("local_a", box_rec(5, "Ran it.", ask="Push?"), rec("stop", 4))
         self.wake(self.STDIN)
@@ -530,15 +537,12 @@ class StartAndStop(unittest.TestCase):
     def start(self, take=False, me=ME):
         return monitor_lib.start(self.tmp.name, "task2", take=take, me=me, now=NOW)
 
-    def test_start_says_when_a_wake_is_due_and_names_the_previous_watcher_on_a_take(self):
+    def test_start_names_the_previous_watcher_and_says_when_a_wake_is_due(self):
         self.store(lastWake=at(50))
         output = self.start()
+        self.assertIn("previous: task1", output)
         self.assertIn("due", output.split())
         self.assertEqual(self.stored()["watcherTaskId"], "task2")
-        # At an expiry the previous watcher has already gone, so only a typed /monitor names it.
-        self.assertNotIn("previous:", output)
-        self.store(lastWake=at(50))
-        self.assertIn("previous: task1", self.start(take=True))
         self.store(lastWake=at(10))
         self.assertNotIn("due", self.start().split())
 

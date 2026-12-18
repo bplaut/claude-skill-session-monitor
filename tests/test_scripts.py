@@ -104,6 +104,20 @@ class Watch(unittest.TestCase):
         ask(self.state, "local_a")
         self.assertEqual(watcher.wait_for(1), ["CHANGED"])
 
+    def test_a_dismissed_row_stays_quiet_while_its_file_grows(self):
+        wake(self.state)
+        ask(self.state, "local_a")
+        wake(self.state)
+        dismissals = os.path.join(self.state, "inbox", "dismissals")
+        os.makedirs(dismissals, exist_ok=True)
+        with open(os.path.join(dismissals, "local_a.json"), "w") as f:
+            json.dump({"at": monitor_lib.now_iso(), "lastActivityAt": "t"}, f)
+        wake(self.state)
+        watcher = self.watch()
+        append(self.state, "local_a", "stop")
+        time.sleep(0.5)
+        self.assertEqual(watcher.stop(), [])
+
     def test_nothing_pending_prints_nothing(self):
         watcher = self.watch()
         time.sleep(0.5)

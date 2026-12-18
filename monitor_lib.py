@@ -702,7 +702,7 @@ def wake(state, text, show=False, me=None, now=None):
     for path in inbox:
         os.remove(path)
 
-    visible = ("state", "what", "then", "detail")
+    visible = ("state", "what", "then", "detail", "blocked")
     changed = set(rows) != set(stored_rows) or any(
         tuple(row[key] for key in visible) != tuple(stored_rows[session].get(key) for key in visible)
         for session, row in rows.items()
@@ -727,8 +727,9 @@ def start(state, task_id, take=False, me=None, now=None):
     monitor back. `owners` keeps every session that has been the owner, which
     is how `measure` knows the monitor's own hook files.
 
-    `previous:` names a watcher to stop. Only a take prints it: at an expiry
-    the recorded watcher is the one that just ended. `due` says a wake should
+    `previous:` names the watcher recorded before this one, to stop: at an
+    expiry it has usually ended already, and stopping it again is harmless,
+    while a watcher left running would wake the monitor twice. `due` says a wake should
     follow: the last one is older than DUE_AFTER, or a watched hook file has
     grown since it, which the watcher does not announce while what is on the
     user stays the same.
@@ -751,7 +752,7 @@ def start(state, task_id, take=False, me=None, now=None):
         if refused:
             return refused
     previous = stored.get("watcherTaskId")
-    if take and previous and previous != task_id:
+    if previous and previous != task_id:
         lines.append("previous: %s" % previous)
     last = stored.get("lastWake")
     if not last or seconds_since(last, now) > DUE_AFTER.total_seconds() or pending_changes(state):
@@ -891,6 +892,9 @@ def measure(state, days=14, excluded=(), now=None):
     - Sessions left out: every session that has run the monitor (`owners` in
       monitor.json, which `start --take` keeps), and those in `excluded`, for
       sessions that audit other sessions rather than do work.
+      A monitor session that stopped before `owners` was kept is unknown:
+      its asks are counted, and asks made while it ran read as not live. So
+      the window should start after the first /monitor on this code.
     - An ask is a box record with ask text. The next reply record in its
       session answers it, and its wait is the minutes from the box to that
       reply. A box that follows it before any reply replaces it, so only the
@@ -966,7 +970,7 @@ def report(state, days=14, excluded=(), now=None):
     lines = [
         "%d days, %d sessions with records" % (days, result["sessions"]),
         "asks: %d, answered: %d" % (len(result["asks"]), len(answered)),
-        "minutes from ask to reply, for asks answered within %d minutes:" % ASK_WAIT_CAP,
+        "minutes from a session's latest ask to the reply, for asks answered within %d minutes:" % ASK_WAIT_CAP,
     ]
     for live in (True, False):
         for blocked_only in (False, True):
