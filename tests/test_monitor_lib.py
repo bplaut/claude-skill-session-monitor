@@ -1,4 +1,4 @@
-"""Tests for monitor_lib: hook records, open items, board rows, and the wake, start and stop commands.
+"""Tests for monitor_lib: hook records, open items, board rows, the wake, start and stop commands, and the measurement.
 
 Run with the same interpreter the hook uses:
     /usr/bin/python3 -m unittest discover -s tests
@@ -550,6 +550,9 @@ class StartAndStop(unittest.TestCase):
         self.store(owner="local_other", stopped="11:00")
         self.assertIn("took over from local_other", self.start(take=True))
         self.assertEqual((self.stored()["owner"], self.stored()["stopped"]), (self.ME, None))
+        # Each session that has run the monitor is kept, for the measurement to leave out.
+        self.start(take=True)
+        self.assertEqual(self.stored()["owners"], ["local_other", self.ME])
 
     def test_stop_keeps_the_last_board_and_marks_it_stopped(self):
         self.store()
@@ -574,6 +577,50 @@ class PendingChanges(unittest.TestCase):
             self.assertEqual(monitor_lib.pending_changes(state), ["local_a"])
             monitor_lib.wake(state, "local_a=t1=0=A\n", me="local_me", now=NOW)
             self.assertEqual(monitor_lib.pending_changes(state), [])
+
+
+class Measure(unittest.TestCase):
+    def test_the_measurement_on_a_small_fixture(self):
+        work = [
+            box_rec(30 * 24 * 60, "Before the window.", ask="Old?"),
+            rec("reply", 30 * 24 * 60 - 1, head="yes"),
+            box_rec(100, "Stuck.", ask="Which cue?", blocked=True),
+            rec("reply", 98, head="the first"),
+            box_rec(95, "Ready.", ask="Push?"),
+            rec("reply", 91, head="<bash-input>git push -u origin ben/x</bash-input>"),
+            rec("waiting", 60, tool_name="Bash", text="make", agent_id=None),
+            rec("resolved", 53, tool_name="Bash", agent_id=None),
+            rec("waiting", 50, tool_name="Write", text="plan.md", agent_id=None),
+            rec("resolved", 49, tool_name="Write", agent_id=None),
+            box_rec(22, "Replaced before any reply.", ask="First try?"),
+            box_rec(20, "Done.", ask="Merge?"),
+            rec("reply", 14, head="yes"),
+            box_rec(5, "Done again.", ask="And now?"),
+        ]
+        # The monitor took turns from 130 to 70 minutes ago, and asked something itself.
+        monitor = [rec("auto", 130), box_rec(99, "Wake.", ask="Mine?"), rec("reply", 97, head="ok"), rec("auto", 70)]
+        named = [box_rec(100, "An audit.", ask="Theirs?"), rec("reply", 90, head="ok")]
+        with tempfile.TemporaryDirectory() as state:
+            with open(os.path.join(state, "monitor.json"), "w") as f:
+                json.dump({"owner": "local_me", "owners": ["local_me"]}, f)
+            os.makedirs(os.path.join(state, "hooks"))
+            for session, records in (("local_a", work), ("local_me", monitor), ("local_x", named)):
+                with open(os.path.join(state, "hooks", session + ".jsonl"), "w") as f:
+                    f.write("".join(json.dumps(record) + "\n" for record in records))
+            result = monitor_lib.measure(state, days=14, excluded=["local_x"], now=NOW)
+            text = monitor_lib.report(state, days=14, excluded=["local_x"], now=NOW)
+        self.assertEqual(result["sessions"], 1)
+        self.assertEqual(
+            result["asks"],
+            [
+                {"wait": 2.0, "blocked": True, "live": True, "shell": None},
+                {"wait": 4.0, "blocked": False, "live": True, "shell": "push or PR"},
+                {"wait": 6.0, "blocked": False, "live": False, "shell": None},
+                {"wait": None, "blocked": False, "live": False, "shell": None},
+            ],
+        )
+        self.assertEqual(result["prompts"], [("Bash", 7.0), ("Write", 1.0)])
+        self.assertIn("n=2 median=3.0 p75=3.5 p90=3.8", text)
 
 
 if __name__ == "__main__":

@@ -5,10 +5,13 @@ Used by hook.py (which Claude Code runs in every session), by watch.py, and
 by the monitor session through the commands at the bottom: `wake` decides
 every board row from the hook records and writes all of the monitor's state,
 so the monitor session only carries data between the app's tools and it.
+`report` is run by hand: it measures how long sessions waited on the user.
 Standard library only, and Python 3.9 syntax, because the hook runs under the
 system interpreter.
 """
 
+import bisect
+import collections
 import datetime
 import json
 import os
@@ -119,17 +122,21 @@ def open_prompt(records):
         record = records[index]
         if record.get("kind") != "waiting":
             continue
-        for later in records[index + 1 :]:
-            kind = later.get("kind")
-            if kind in ("stop", "reply"):
-                return None
-            if kind == "resolved" and (later.get("agent_id"), later.get("tool_name")) == (
-                record.get("agent_id"),
-                record.get("tool_name"),
-            ):
-                return None
+        if any(closes_prompt(later, record) for later in records[index + 1 :]):
+            return None
         return record
     return None
+
+
+def closes_prompt(later, prompt):
+    """Whether the record `later` closes the `waiting` record `prompt`, by open_prompt's rule."""
+    kind = later.get("kind")
+    if kind in ("stop", "reply"):
+        return True
+    return kind == "resolved" and (later.get("agent_id"), later.get("tool_name")) == (
+        prompt.get("agent_id"),
+        prompt.get("tool_name"),
+    )
 
 
 def record_for(event, recent):
@@ -706,7 +713,8 @@ def start(state, task_id, take=False, me=None, now=None):
     With `take` (a typed /monitor) this session becomes the owner and a stop is
     cleared. Without it (a watcher expiry) another owner or a stop refuses, and
     nothing is written, so an old session's expiring watcher cannot take the
-    monitor back.
+    monitor back. `owners` keeps every session that has been the owner, which
+    is how `measure` knows the monitor's own hook files.
 
     `previous:` names a watcher to stop. Only a take prints it: at an expiry
     the recorded watcher is the one that just ended. `due` says a wake should
@@ -722,7 +730,11 @@ def start(state, task_id, take=False, me=None, now=None):
     if take:
         if stored.get("owner") and stored["owner"] != me:
             lines.append("took over from %s" % stored["owner"])
-        stored = dict(stored, owner=me, stopped=None)
+        owners = list(stored.get("owners", []))
+        for session in (stored.get("owner"), me):
+            if session and session not in owners:
+                owners.append(session)
+        stored = dict(stored, owner=me, stopped=None, owners=owners)
     else:
         refused = refusal(stored, me)
         if refused:
@@ -797,12 +809,197 @@ def watched_on_you(state):
     return on_you_keys(current), on_you_keys(rows)
 
 
+# The measurement's fixed values; `measure` says how each is used.
+ASK_WAIT_CAP = 240  # minutes
+LIVE_WITHIN = 40 * 60  # seconds
+SLOW_PROMPT = 5  # minutes
+SHELL_RUN = "<bash-input>"
+COMMAND_CLASSES = (
+    ("push or PR", re.compile(r"git push|gh pr create")),
+    ("uv, make or a script", re.compile(r"uv run|make |python|\.sh")),
+    ("other git", re.compile(r"git (merge|fetch|switch|pull|branch|worktree)")),
+    ("kubectl or fl", re.compile(r"kubectl|\bfl ")),
+    ("file command", re.compile(r"\b(cp|mv|rm|mkdir)\b")),
+)
+
+
+def record_time(record):
+    """A hook record's time, in seconds since the epoch."""
+    return datetime.datetime.fromisoformat(record["ts"]).timestamp()
+
+
+def session_asks(records):
+    """Each ask in a session's records, as (its box record, the reply record that answered it or None)."""
+    asks, pending = [], None
+    for record in records:
+        kind = record.get("kind")
+        if kind == "box":
+            pending = record if record.get("ask") else None
+        elif kind == "reply" and pending is not None:
+            asks.append((pending, record))
+            pending = None
+    if pending is not None:
+        asks.append((pending, None))
+    return asks
+
+
+def closed_prompts(records):
+    """Each permission prompt in a session's records that a later record closed, as (waiting record, closing record)."""
+    closed = []
+    for index, record in enumerate(records):
+        if record.get("kind") == "waiting":
+            closing = next((later for later in records[index + 1 :] if closes_prompt(later, record)), None)
+            if closing is not None:
+                closed.append((record, closing))
+    return closed
+
+
+def command_class(head):
+    """The first of COMMAND_CLASSES whose pattern a shell run's text contains, else "other"."""
+    for name, pattern in COMMAND_CLASSES:
+        if pattern.search(head):
+            return name
+    return "other"
+
+
+def monitor_live(at, monitor_times):
+    """Whether the sorted `monitor_times` have one within LIVE_WITHIN before `at` and one within it after."""
+    index = bisect.bisect_left(monitor_times, at)
+    before = index > 0 and at - monitor_times[index - 1] <= LIVE_WITHIN
+    after = index < len(monitor_times) and monitor_times[index] - at <= LIVE_WITHIN
+    return before and after
+
+
+def measure(state, days=14, excluded=(), now=None):
+    """How long sessions waited on the user, from the hook records alone. Read-only.
+
+    The definitions are fixed here so that one run can be compared with another:
+
+    - The window is the `days` days before `now`. Only records timed inside it
+      are read, so an ask whose reply falls outside it is unanswered.
+    - Sessions left out: every session that has run the monitor (`owners` in
+      monitor.json, which `start --take` keeps), and those in `excluded`, for
+      sessions that audit other sessions rather than do work.
+    - An ask is a box record with ask text. The next reply record in its
+      session answers it, and its wait is the minutes from the box to that
+      reply. A box that follows it before any reply replaces it, so only the
+      later one counts. It is blocked when its box was recorded as blocked.
+    - The monitor was live for an ask when a monitor session's hook file has a
+      record within LIVE_WITHIN before the ask's time and another within
+      LIVE_WITHIN after it. A running monitor takes a turn at least at each
+      30-minute watcher expiry.
+    - An ask was answered by a shell run when its reply starts with SHELL_RUN,
+      and the run's class is command_class of the reply's recorded start.
+    - A permission prompt is a waiting record, and it waited until the first
+      later record that closes it by open_prompt's rule. An approved tool
+      closes its prompt when it finishes, so its running time counts as wait.
+      A prompt nothing closed is not counted.
+
+    Returns `sessions`, the number of sessions counted that have a record in
+    the window; `asks`, one {wait, blocked, live, shell} per ask, with `wait`
+    None when unanswered and `shell` None or the run's class; and `prompts`,
+    one (tool name, minutes waited) per closed prompt. Raises ValueError when
+    monitor.json names no session that has run the monitor.
+    """
+    now = now or datetime.datetime.now().astimezone()
+    owners = read_json(os.path.join(state, "monitor.json"), {}).get("owners")
+    if not owners:
+        raise ValueError("monitor.json names no session that has run the monitor; type /monitor in it first")
+    end = now.timestamp()
+    begin = end - days * 24 * 60 * 60
+    monitor_times, work = [], {}
+    for session, path in hook_files(state):
+        with open(path, "rb") as f:
+            records, _ = read_records(f.read())
+        if session in owners:
+            monitor_times += [record_time(record) for record in records]
+        elif session not in excluded:
+            work[session] = [record for record in records if begin <= record_time(record) < end]
+    monitor_times.sort()
+
+    asks, prompts = [], []
+    for records in work.values():
+        for box, reply in session_asks(records):
+            head = (reply.get("head") or "") if reply else ""
+            asks.append(
+                {
+                    "wait": (record_time(reply) - record_time(box)) / 60 if reply else None,
+                    "blocked": bool(box.get("blocked")),
+                    "live": monitor_live(record_time(box), monitor_times),
+                    "shell": command_class(head) if head.startswith(SHELL_RUN) else None,
+                }
+            )
+        for waiting, closing in closed_prompts(records):
+            prompts.append((waiting.get("tool_name"), (record_time(closing) - record_time(waiting)) / 60))
+    return {"sessions": sum(1 for records in work.values() if records), "asks": asks, "prompts": prompts}
+
+
+def quantile(values, fraction):
+    """The value `fraction` of the way through the sorted values, interpolating between neighbors."""
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * fraction
+    below = int(position)
+    above = min(below + 1, len(ordered) - 1)
+    return ordered[below] + (ordered[above] - ordered[below]) * (position - below)
+
+
+def report(state, days=14, excluded=(), now=None):
+    """`measure` as text: its counts, and the median, 75th and 90th percentile of the waits.
+
+    The waits are of asks answered within ASK_WAIT_CAP minutes, so that a few
+    asks left overnight do not set the percentiles. A permission prompt is
+    slow when it waited over SLOW_PROMPT minutes.
+    """
+    result = measure(state, days, excluded, now)
+    answered = [ask for ask in result["asks"] if ask["wait"] is not None]
+    lines = [
+        "%d days, %d sessions with records" % (days, result["sessions"]),
+        "asks: %d, answered: %d" % (len(result["asks"]), len(answered)),
+        "minutes from ask to reply, for asks answered within %d minutes:" % ASK_WAIT_CAP,
+    ]
+    for live in (True, False):
+        for blocked_only in (False, True):
+            waits = [
+                ask["wait"]
+                for ask in answered
+                if ask["wait"] < ASK_WAIT_CAP and ask["live"] == live and (ask["blocked"] or not blocked_only)
+            ]
+            name = ("monitor live" if live else "monitor not live") + (", blocked asks" if blocked_only else "")
+            spread = " median=%.1f p75=%.1f p90=%.1f" % tuple(quantile(waits, f) for f in (0.5, 0.75, 0.9)) if waits else ""
+            lines.append("  %s: n=%d%s" % (name, len(waits), spread))
+    slow = collections.Counter(tool for tool, minutes in result["prompts"] if minutes > SLOW_PROMPT)
+    lines.append("permission prompts that waited over %d minutes: %d of %d" % (SLOW_PROMPT, sum(slow.values()), len(result["prompts"])))
+    lines += ["  %s: %d" % item for item in slow.most_common()]
+    shell = collections.Counter(ask["shell"] for ask in answered if ask["shell"])
+    lines.append("asks answered by a shell run: %d of %d" % (sum(shell.values()), len(answered)))
+    lines += ["  %s: %d" % item for item in shell.most_common()]
+    return "\n".join(lines)
+
+
+def report_options(arguments):
+    """`--days N` and any number of `--exclude <session id>`, as (days, excluded); anything else raises ValueError."""
+    days, excluded = 14, []
+    arguments = list(arguments)
+    while arguments:
+        flag = arguments.pop(0)
+        if flag == "--days" and arguments:
+            days = int(arguments.pop(0))
+        elif flag == "--exclude" and arguments and SESSION_ID.match(arguments[0]):
+            excluded.append(arguments.pop(0))
+        else:
+            raise ValueError("%r is not --days N or --exclude <session id>" % flag)
+    return days, excluded
+
+
 USAGE = """usage:
   monitor_lib.py wake <state-dir> [--print]     one wake; the Active sessions on stdin, one per line:
                                                 <id>=<lastActivityAt>=<0|1>=<title>, and optionally done <words>
   monitor_lib.py start <state-dir> <task id> [--take]
                                                 record the watcher; --take makes this session the monitor
   monitor_lib.py stop <state-dir>               stop the monitor and write the stopped board
+  monitor_lib.py report <state-dir> [--days N] [--exclude <session id>]...
+                                                measure the waits of the last N days (14), leaving out
+                                                the monitor's own sessions and any excluded ones
 """
 
 
@@ -815,6 +1012,9 @@ def main(argv):
             print(start(argv[2], argv[3], take=argv[4:] == ["--take"]))
         elif command == "stop" and len(argv) == 3:
             print(stop(argv[2]))
+        elif command == "report" and len(argv) >= 3:
+            days, excluded = report_options(argv[3:])
+            print(report(argv[2], days, excluded))
         else:
             sys.stderr.write(USAGE)
             return 2
