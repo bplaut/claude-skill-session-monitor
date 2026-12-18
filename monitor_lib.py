@@ -26,7 +26,13 @@ BOX_TOOL = "mcp__ccd_turn__wrap_up"
 
 # A background task finishing reaches the session as a prompt too. These are
 # the openings of such prompts; a prompt that starts with one is not the user.
-AUTOMATED_PROMPT_PREFIXES = ("<task-notification", "[SYSTEM NOTIFICATION", "<agent-message", "<cross-session-message")
+AUTOMATED_PROMPT_PREFIXES = (
+    "<task-notification",
+    "[SYSTEM NOTIFICATION",
+    "<agent-message",
+    "<cross-session-message",
+    "<side-sessions-event",
+)
 
 # The app puts notes in front of prompts, the user's included, so the text
 # after these blocks is what decides who wrote a prompt.
@@ -577,10 +583,15 @@ def board_document(rows, stamps, note=None, stopped=None, seen=()):
     }
 
 
+def is_blocked(row):
+    """Whether a row is blocked. A row stored before rows recorded it reads as not blocked until the next wake rewrites it."""
+    return row.get("blocked", False)
+
+
 def on_you_counts(rows):
     """How many rows are blocked, and how many are on the user; a blocked row is one of those on the user."""
     on_you = [row for row in rows.values() if row["state"] == "you"]
-    return sum(1 for row in on_you if row["blocked"]), len(on_you)
+    return sum(1 for row in on_you if is_blocked(row)), len(on_you)
 
 
 def monitor_title(rows, stamps):
@@ -606,7 +617,7 @@ def chat_table(rows, stamps):
         except (TypeError, ValueError):
             return 0
 
-    ordered = sorted(rows.items(), key=lambda item: (order[item[1]["state"]], not item[1]["blocked"], -when(item)))
+    ordered = sorted(rows.items(), key=lambda item: (order[item[1]["state"]], not is_blocked(item[1]), -when(item)))
     for session, row in ordered:
         link = "[%s](#%s)" % (cell(row["title"]) or session, session)
         if row["state"] == "you":

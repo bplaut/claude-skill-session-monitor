@@ -143,6 +143,7 @@ class RecordFor(unittest.TestCase):
             "  <task-notification>",
             '<agent-message from="a48f0075dce49089d"> [Subagent hand-back] The text below',
             '<cross-session-message from="local_3171f249">\nThe run finished',
+            "<side-sessions-event>None of the sessions you started is working now",
             "<system-reminder>\nLinked sessions now: x (idle).\n</system-reminder>\n\n",
             "<system-reminder>\nLinked sessions now.\n</system-reminder>\n<task-notification>\n<task-id>b0</task-id>",
             "",
@@ -429,6 +430,18 @@ class Wake(unittest.TestCase):
         self.assertTrue(chat.startswith("**1 blocked · 2 on you**"), chat)
         # The blocked session comes first, though the other one asked later.
         self.assertLess(chat.index("Which cue?"), chat.index("Push?"))
+
+    def test_rows_stored_before_blocked_existed_still_make_a_board(self):
+        self.hook("local_a", box_rec(5, "Ran it.", ask="Push?"), rec("stop", 4))
+        self.wake(self.STDIN)
+        path = os.path.join(self.state, "monitor.json")
+        with open(path) as f:
+            stored = json.load(f)
+        for row in stored["rows"].values():
+            del row["blocked"]
+        with open(path, "w") as f:
+            json.dump(stored, f)
+        self.assertIn("title: 0 blocked · 1 on you · ", self.wake("", show=True))
 
     def test_empty_stdin_keeps_the_rows_and_writes_only_the_board(self):
         self.wake(self.STDIN)
